@@ -3,7 +3,7 @@
 ==============================================================================
 
 Each script is ONE self-contained file. Put the one file for your image on
-the image, run it, and answer its questions using the README. Nothing else
+the image, run it, and answer a few questions from the README. Nothing else
 has to be downloaded.
 
 Only run these scripts on competition or practice images - never on your own
@@ -39,16 +39,17 @@ computer. They make big system changes.
  STEP 2 - BEFORE YOU RUN IT
 ------------------------------------------------------------------------------
 
-  1. Answer and SAVE every Forensics Question first. The scripts remove
-     users, files and programs that a question may ask about.
-  2. Open the README and keep it open. The script asks you for:
-       - the authorized ADMINISTRATORS
-       - the authorized standard USERS
-       - required services (for example SSH, FTP, Samba, web server, DNS,
-         Remote Desktop, printing)
-       - required programs, and programs that are NOT allowed
-       - users or groups to create, and passwords to change
-  3. Close Firefox and any other browser.
+  1. Answer and SAVE every Forensics Question first. The scripts delete
+     unauthorized users, media files (music, videos) and programs that a
+     question may ask about.
+  2. Open the README and keep it open. Have these ready:
+       - the authorized USERS and the authorized ADMINISTRATORS
+       - the critical services (for example SSH, FTP, Samba/SMB, web server,
+         DNS, Remote Desktop, printing)
+       - groups the README says to create or fill
+       - programs the README says to keep or install
+  3. Close Firefox and other browsers. The script closes Firefox anyway, so
+     save anything that is open in it.
   4. Take a VM snapshot if you can, so you can go back if something breaks.
 
 
@@ -138,19 +139,61 @@ computer. They make big system changes.
  STEP 6 - ANSWERING THE QUESTIONS
 ------------------------------------------------------------------------------
 
-  - Type user names exactly as the README writes them. Each question shows
-    an example of how to separate several names.
-  - Pressing Enter alone accepts the default. [Y/n] means the default is
-    yes, [y/N] means the default is no.
-  - Answer yes to a service question (SSH, FTP, Samba, web server, database,
-    Remote Desktop ...) ONLY if the README says it is needed. Needed services
-    are kept and secured; the others are turned off.
-  - When it asks for a password, type a new strong password (never a real
-    personal one).
-  - If it asks you to type YES (for example to confirm the Forensics
-    Questions are done), type the word YES.
-  - Let it finish. It can take a while - installing updates is the slow
-    part. Do not close the window until it says it is done.
+  The script only asks what it cannot find out by itself (about 6 to 8
+  questions). After you confirm the summary it runs on its own and asks
+  nothing else.
+
+  USERS - type names exactly as the README writes them, separated by commas
+  or spaces.
+      Windows: first question = standard users, second = administrators.
+      Linux:   first question = ALL authorized users (administrators too),
+               second = administrators only.
+
+  PASSWORD - every authorized user except you gets a new password (this is
+  a common scoring item). Either type ONE new strong password for all of
+  them, or just press Enter: then each user gets their own random strong
+  password, saved in a file (see Step 7). The account you are logged in
+  with is never changed.
+
+  CRITICAL SERVICES - the script first shows what is installed. Type every
+  service the README says is needed:
+      Windows: RDP, SMB, FTP, IIS, SSH, DNS, DHCP, Printing
+      Linux:   ssh apache2 vsftpd samba mysql
+  Only those are kept and secured; the other services and server programs
+  are turned off or removed. Press Enter if the README needs none.
+  (Linux asks one extra question for FTP or Samba: anonymous/guest access.)
+
+  GROUPS - only if the README says to create or fill a group:
+      Windows: user:group           alice:Accounting, bob:Remote Desktop Users
+      Linux:   group:user1,user2    accounting:alice,bob;developers:carol
+  Missing groups are created.
+
+  SHARED FOLDERS (Windows, only asked if the image has some) - type the ones
+  the README says to keep. The others are removed.
+
+  PROGRAMS TO KEEP - programs the README says to keep or install, for
+  example Firefox, Thunderbird, Notepad++. Hacking tools and games are
+  removed anyway.
+
+  "OTHER SPECIFIC INSTRUCTIONS?" - press Enter (= no) unless the README
+  mentions things like extra firewall ports, a password policy, a time
+  zone, extra prohibited programs, users to lock, or files that must not
+  be deleted. Answer y and it asks about each one (Enter skips an item).
+
+  SUMMARY - before changing anything the script shows who will be deleted,
+  who loses admin rights, which accounts are created and whose passwords
+  change. Check the names against the README, then:
+      - Enter or y = Forensics Questions are saved, start hardening
+      - n          = stop without changing anything (fix your answers and
+                     run it again)
+
+  Good to know:
+    - Authorized users that do not exist yet are created automatically.
+    - If a name you typed looks like a typo of an existing account (you
+      typed "jonh" and "john" exists), the existing account is kept and the
+      typo is not created.
+    - Pressing Enter alone accepts the default. [Y/n] means the default is
+      yes, [y/N] means the default is no.
 
 
 ------------------------------------------------------------------------------
@@ -161,11 +204,20 @@ computer. They make big system changes.
      fix by itself - do those by hand.
        Windows: C:\CP-Notes\CP-Manual-Checklist.txt
        Linux:   /var/log/cp-ext/manual-checklist.txt
-  2. Write down any passwords the script created:
+  2. If you pressed Enter at the password question, write down the new
+     passwords:
        Windows: C:\CP-Notes\generated-passwords.txt
        Linux:   sudo cat /root/cp-ext-generated-passwords.txt
                 (Mint/Ubuntu may also use /root/cp_generated_passwords.txt)
-  3. Restart if the script says a restart is needed. Then check that the
+     If a user is listed more than once, the LAST line is the current
+     password. "NOT APPLIED" means that user kept the old password.
+  3. Updates keep installing in the BACKGROUND after the script ends, so the
+     script itself finishes fast. Do not restart until they are done:
+       Linux:   sudo tail /var/log/cp-apt-upgrade.log
+                (done when the last line says CP_UPGRADE_DONE)
+       Windows: C:\CP-Notes\app-updates.log  (done at CP_APP_UPDATES_DONE)
+                C:\CP-Notes\wu-install.log   (Windows Update)
+     Then restart if the script says a restart is needed, and check that the
      score went up and that the services the README needs still work.
   4. Running the script again is fine (for example after fixing things by
      hand).
@@ -186,6 +238,34 @@ computer. They make big system changes.
     Windows: C:\CP-Notes\rollback-<date>  and  C:\CP-Notes\ext-backup-<date>
     Linux:   /var/backups/cp-ext-<date>
              (Debian: /var/backups/cp-rollback-<date>)
+
+
+------------------------------------------------------------------------------
+ STEP 8 - OPTIONAL SWITCHES (most teams never need these)
+------------------------------------------------------------------------------
+
+  Add a switch after the file name:
+    Linux:    sudo bash UbuntuMegaScript.sh --keep-passwords
+    Windows:  in an Administrator PowerShell (Step 4, second way):
+              powershell -ExecutionPolicy Bypass -File .\WindowsDesktopMegaScript.ps1 -KeepPasswords
+
+  Linux:
+    --keep-passwords      do not give authorized users new passwords
+    --unlisted lock       LOCK accounts that are not in your user list
+                          instead of deleting them (--unlisted keep = leave
+                          them alone)
+    --wait-for-upgrades   install all updates before finishing (slower)
+    --full-upgrade        also run apt full-upgrade in the background
+                          (Ubuntu and Mint)
+    --scan                also run rootkit/antivirus scanners (slow)
+    --full-audit          also write the long read-only audit report (slow)
+    --step-by-step        ask before every section (slow)
+
+  Windows:
+    -KeepPasswords        do not give authorized users new passwords
+    -WaitForUpdates       install application updates before finishing
+                          instead of in the background (slower)
+    -StepByStep           ask before every section (slow)
 
 
 ------------------------------------------------------------------------------
@@ -229,7 +309,13 @@ computer. They make big system changes.
     Automatic updates are running. Just wait - the script continues by
     itself.
 
+  You cannot find a password the script set
+    Look in the generated-passwords file from Step 7 (the last line for
+    that user). No file means either you typed a password yourself (then
+    that is the password for every authorized user) or no passwords were
+    changed.
+
   A service the README needs stopped working
     Turn it back on (Windows: services.msc; Linux: sudo systemctl enable
-    --now <service>) and next time answer yes to that service's question.
+    --now <service>) and next time type it in the CRITICAL SERVICES answer.
     Or restore your snapshot and run the script again.

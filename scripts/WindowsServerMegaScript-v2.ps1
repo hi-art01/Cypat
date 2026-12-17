@@ -1540,7 +1540,7 @@ if ($sec) {
         } else {
             try {
                 if (-not (Get-LocalUser -Name $nu -ErrorAction SilentlyContinue)) {
-                    New-LocalUser -Name $nu -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                    New-LocalUser -Name $nu -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                     net user $nu /logonpasswordchg:yes | Out-Null
                     Add-LocalGroupMember -Group 'Users' -Member $nu -ErrorAction SilentlyContinue | Out-Null
                     Info "Created requested local user $nu; require password change at next logon"
@@ -3164,7 +3164,7 @@ if (Confirm-Prompt "Apply supplemental account, privileged-group, and security-o
                 if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin) { continue }
                 if (Get-LocalUser -Name $acct -ErrorAction SilentlyContinue) { continue }
                 try {
-                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                     net user $acct /logonpasswordchg:yes | Out-Null
                     $targetGroup = if ($acct -in $AuthorizedAdmins) { 'Administrators' } else { 'Users' }
                     Add-LocalGroupMember -Group $targetGroup -Member $acct -ErrorAction SilentlyContinue

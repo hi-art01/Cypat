@@ -1265,7 +1265,7 @@ $AllowedPorts = @($AllowedPorts | ForEach-Object { $_.Trim() } | Where-Object { 
 $ExtraProhibited = @($ExtraProhibited | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $RequiredGroupMemberships = @($RequiredGroupMemberships | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $UsersToCreate = @($UsersToCreate | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-$KeepFiles = @($KeepFiles | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$KeepFiles = @($KeepFiles | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $TimeZone = if ($TimeZone) { $TimeZone.Trim() } else { '' }
 $script:Aggressive = -not $Conservative
 
@@ -1486,7 +1486,7 @@ if ($sec) {
         } else {
             try {
                 if (-not (Get-LocalUser -Name $nu -ErrorAction SilentlyContinue)) {
-                    New-LocalUser -Name $nu -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                    New-LocalUser -Name $nu -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                     net user $nu /logonpasswordchg:yes | Out-Null
                     Add-LocalGroupMember -Group 'Users' -Member $nu -ErrorAction SilentlyContinue | Out-Null
                     Info "Created requested local user $nu; require password change at next logon"
@@ -1703,7 +1703,7 @@ if ($IsDomainController -and $adModuleAvailable) {
             if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin) { continue }
             if (Get-LocalUser -Name $acct -ErrorAction SilentlyContinue) { continue }
             try {
-                New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                 net user "$acct" /logonpasswordchg:yes /passwordreq:yes /passwordchg:yes 2>$null | Out-Null
                 $targetGroup = if ($acct -in $AuthorizedAdmins) { 'Administrators' } else { 'Users' }
                 Add-LocalGroupMember -Group $targetGroup -Member $acct -ErrorAction SilentlyContinue
@@ -3727,7 +3727,7 @@ if (Confirm-Prompt "Apply supplemental account, privileged-group, and security-o
                 if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin) { continue }
                 if (Get-LocalUser -Name $acct -ErrorAction SilentlyContinue) { continue }
                 try {
-                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                     net user $acct /logonpasswordchg:yes | Out-Null
                     $targetGroup = if ($acct -in $AuthorizedAdmins) { 'Administrators' } else { 'Users' }
                     Add-LocalGroupMember -Group $targetGroup -Member $acct -ErrorAction SilentlyContinue

@@ -319,6 +319,7 @@ get_input() {
   fi
   read -rp "$prompt [Default: ${default_val:-none}]: " val </dev/tty
   val=$(trim_ws "$val")
+  [ -n "$val" ] && CP_TYPED="$CP_TYPED$var_name "
   val="${val:-$default_val}"
   printf -v "$var_name" '%s' "$val"
 }
@@ -351,6 +352,10 @@ ask_dangerous() {
     return 0
   fi
   if [ "$NON_INTERACTIVE" = "yes" ]; then return 1; fi
+  if [ "${ALL_MODULES:-no}" = "yes" ] && [ "${STEP_BY_STEP:-no}" != "yes" ]; then
+    finding "Skipped (needs a human decision): $prompt"
+    return 1
+  fi
   read -rp "$(echo -e "${R}[! CONFIRM]${N}") ${prompt} [y/N]: " reply </dev/tty
   [[ "$reply" =~ ^[Yy] ]]
 }
@@ -759,21 +764,35 @@ FAST_MODE="yes"
 CLI_AGGRESSIVE=""
 AGGRESSIVE_AUTO="yes"
 SAMBA_GUEST_OK="no"
+STEP_BY_STEP="no"
+RUN_SCANNERS="no"
+FULL_AUDIT="no"
+FOREGROUND_UPGRADE="no"
+CLI_FULL_UPGRADE=""
+CLI_KEEP_PASSWORDS="no"
+CLI_UNLISTED=""
+CP_TYPED=" "
 
 cp_usage() {
   cat <<'USAGE'
 Usage: sudo bash DebianMegaScriptog.sh [options]
-  (no options)            interactive: answer the README questions in the terminal
+  (no options)            a few README questions, then everything runs automatically
   -y, --non-interactive   no prompts; uses the flags below and safe defaults
   --users "a b c"         authorized users (normal + admin)
   --admins "a"            authorized administrators
-  --keep "ssh apache2"    required services/packages to keep
+  --keep "ssh apache2"    critical services/packages to keep
   --ports "22/tcp 80/tcp" extra firewall ports to allow
-  --password 'P@ss'       password for created/reset accounts
+  --password 'P@ss'       password for every authorized user (default: random, saved in /root)
+  --keep-passwords        do not give authorized users new passwords
   --reset-password-users "a b" | ALL
   --group-memberships 'grp:u1,u2;grp2:u3'
   --force-change "a b"    users who must change password at next login
-  --media-exts "mp3 mp4"  prohibited media extensions to delete
+  --media-exts "mp3 mp4"  media types to delete (default: common audio/video; none = keep)
+  --unlisted delete|lock|keep   accounts not in --users (default: delete)
+  --step-by-step          ask before every section (slower)
+  --scan                  also run rootkit/antivirus scanners (slow)
+  --wait-for-upgrades     install all updates before finishing instead of in the background
+  --full-audit            also run the full dpkg --verify report (slower)
   --aggressive            auto-approve high-confidence destructive fixes (default)
   --conservative          ask before every destructive fix (skipped with -y)
   --samba-guest           README allows Samba guest/anonymous access
@@ -802,6 +821,13 @@ while [[ $# -gt 0 ]]; do
     --group-memberships) CLI_GROUP_MEMBERSHIPS="${2:-}"; shift 2 2>/dev/null || shift ;;
     --force-change) CLI_FORCE_CHANGE=$(normalize_list "${2:-}"); shift 2 2>/dev/null || shift ;;
     --media-exts) CLI_MEDIA_EXTS=$(normalize_list "${2:-}"); shift 2 2>/dev/null || shift ;;
+    --step-by-step) STEP_BY_STEP="yes"; shift ;;
+    --scan) RUN_SCANNERS="yes"; shift ;;
+    --full-audit) FULL_AUDIT="yes"; shift ;;
+    --full-upgrade) CLI_FULL_UPGRADE="yes"; shift ;;
+    --wait-for-upgrades|--foreground-upgrade) FOREGROUND_UPGRADE="yes"; shift ;;
+    --keep-passwords) CLI_KEEP_PASSWORDS="yes"; shift ;;
+    --unlisted) CLI_UNLISTED="${2:-}"; shift 2 2>/dev/null || shift ;;
     *) shift ;;
   esac
 done
@@ -859,13 +885,8 @@ fi
 # FORENSICS GATE
 # ---------------------------------------------------------------------
 if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ]; then
-  echo -e "\n${R}*** FORENSICS GATE ***${N}"
-  echo "Answer and save all Forensics Questions BEFORE making system changes!"
-  while true; do
-    read -rp "Have you answered and saved ALL Forensics Questions? Type YES to continue: " fgated </dev/tty
-    [[ "$fgated" =~ ^[Yy][Ee]?[Ss]?$ ]] && break
-    echo "Please answer Forensics Questions first, then type YES."
-  done
+  echo -e "\n${Y}Reminder: answer and SAVE every Forensics Question before you confirm the summary below -${N}"
+  echo -e "${Y}the script deletes users, files and programs they may ask about.${N}"
 fi
 
 # ---------------------------------------------------------------------
@@ -946,70 +967,132 @@ DEFAULT_CUR_USER="${SUDO_USER:-$(whoami)}"
 get_input "1) Authorized USERS total (normal + admin, space/comma-separated; e.g. 'alice bob charlie')" AUTHORIZED_USERS "$DEFAULT_CUR_USER"
 get_input "2) Authorized ADMINISTRATORS only (space/comma-separated; e.g. 'alice')" ADMIN_USERS "$DEFAULT_CUR_USER"
 
+# Shows which accounts will be deleted/demoted so a typo is caught before anything changes.
+cp_preview_changes() {
+  local u del="" dem="" verb="DELETE"
+  [ "$UNAUTHORIZED_ACTION" = "lock" ] && verb="LOCK  "
+  if [ "$UNAUTHORIZED_ACTION" = "delete-home" ] || [ "$UNAUTHORIZED_ACTION" = "lock" ]; then
+    for u in $(awk -F: '$1 != "root" && (($3 >= 1000 && $3 < 65534) || index($6, "/home/") == 1) { print $1 }' /etc/passwd 2>/dev/null); do
+      [ "$u" = "${SUDO_USER:-}" ] && continue
+      inlist "$u" "$AUTHORIZED_USERS $ADMIN_USERS" || del="$del $u"
+    done
+  fi
+  for u in $(for g in sudo admin; do getent group "$g" 2>/dev/null | cut -d: -f4 | tr ',' ' '; done | tr ' ' '\n' | sort -u); do
+    [ -n "$u" ] && [ "$u" != "${SUDO_USER:-}" ] || continue
+    inlist "$u" "$ADMIN_USERS" || dem="$dem $u"
+  done
+  echo -e "${R}Accounts to $verb   :${del:- none}${N}"
+  echo -e "${R}Admin rights removed :${dem:- none}${N}"
+  if [ "${CPX_BLANKET_RESET:-no}" = "yes" ]; then
+    if [ "$NEW_PASSWORD" = "NONE" ] || [ -z "$NEW_PASSWORD" ]; then
+      echo "New passwords        : random for every authorized user except ${SUDO_USER:-you} (/root/cp-ext-generated-passwords.txt)"
+    else
+      echo "New passwords        : the password you typed, for every authorized user except ${SUDO_USER:-you}"
+    fi
+  fi
+}
+# Step 0 asks only what has to come from the README. Everything else uses
+# score-focused defaults; the detailed README questions are one "y" away.
+CP_DEFAULT_MEDIA="mp3 mp4 m4a m4v wav flac ogg oga aac wma avi mkv mov wmv mpg mpeg webm 3gp flv"
+cp_lower_list() { normalize_list "${1,,}"; }
+
+cp_readme_extras() {
+  local cp_x=""
+  echo -e "\n${G}=== README special instructions (Enter = not mentioned in the README) ===${N}"
+  echo "Accounts that are not in your user list are already removed automatically."
+  prompt_read "Users the README says to LOCK/disable but keep: " README_LOCK_USERS
+  prompt_read "Users that must change their password at next login: " cp_x
+  [ -n "$cp_x" ] && FORCE_CHANGE_USERS="$cp_x"
+  prompt_read "Users whose passwords must be reset (names or ALL; Enter = every authorized user anyway): " cp_x
+  [ -n "$cp_x" ] && RESET_PASSWORD_USERS="$cp_x"
+  prompt_read "Extra PROHIBITED software named in the README (hacking tools/games are removed anyway): " EXTRA_PROHIBITED
+  prompt_read "Media types to delete (Enter = mp3 mp4 wav ogg avi mkv mov and similar; none = keep media): " cp_x
+  [ -n "$cp_x" ] && PROHIBITED_MEDIA_EXTS="$cp_x"
+  prompt_read "Extra firewall ports to ALLOW (e.g. '8080/tcp'): " cp_x
+  [ -n "$cp_x" ] && UFW_ALLOW="$UFW_ALLOW $cp_x"
+  prompt_read "Firewall ports/services to DENY: " UFW_DENY
+  prompt_read "SSH port if the README gives one (Enter = 22): " cp_x
+  [ -n "$cp_x" ] && SSH_PORT="$cp_x"
+  prompt_read "SSH AllowUsers list if the README gives one: " SSH_ALLOW_USERS_SPEC
+  prompt_read "Password policy 'MinLen MaxDays MinDays WarnDays History' (Enter = 12 90 7 14 5): " cp_x
+  [ -n "$cp_x" ] && read -r MIN_LEN MAX_DAYS MIN_DAYS WARN_DAYS PASSWORD_HISTORY <<< "$cp_x"
+  prompt_read "Folders/files that must NOT be deleted: " cp_x
+  [ -n "$cp_x" ] && PROTECTED_PATHS="$PROTECTED_PATHS $cp_x"
+  prompt_read "Accounts NOT in your user list: delete / lock / keep (Enter = delete): " cp_x
+  case "${cp_x,,}" in
+    lock*) UNAUTHORIZED_ACTION="lock" ;;
+    keep*|none) UNAUTHORIZED_ACTION="none" ;;
+    d*) UNAUTHORIZED_ACTION="delete-home" ;;
+  esac
+  return 0
+}
+
 if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ]; then
-  if [ -z "$NEW_PASSWORD" ]; then
-    read -rsp "3) Strong password to set for created/reset accounts (Enter = skip password resets): " NEW_PASSWORD </dev/tty
-    echo ""
+  cp_srv=$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' openssh-server apache2 nginx lighttpd vsftpd proftpd-basic pure-ftpd samba mysql-server mariadb-server postgresql bind9 isc-dhcp-server nfs-kernel-server cups postfix dovecot-core squid xrdp x11vnc redis-server snmpd slapd tomcat9 tomcat10 docker.io 2>/dev/null | awk '$2 ~ /^ii/ { printf "%s ", $1 }')
+  echo -e "\n${Y}Server software installed on this image:${N} ${cp_srv:-none of the common server packages}"
+  echo "Only the critical services you type are kept; other server software is removed or disabled."
+  get_input "3) Critical SERVICES from the README (e.g. 'ssh apache2 vsftpd samba'; Enter = none)" KEEP_SERVICES ""
+  cp_ftp="no"; cp_smb="no"
+  for cp_x in $(cp_lower_list "$KEEP_SERVICES"); do
+    case "$cp_x" in
+      ftp|ftpd|vsftpd|proftpd|proftpd-*|pure-ftpd|pure-ftpd-*|ftp-server) cp_ftp="yes" ;;
+      samba|smb|smbd|samba-*|file-sharing|windows-file-sharing) cp_smb="yes" ;;
+    esac
+  done
+  if [ "$cp_ftp" = "yes" ]; then
+    prompt_read "    Which FTP logins does the README allow: local / anonymous / both (Enter = local): " cp_x
+    case "${cp_x,,}" in anon*) FTP_MODE="anonymous" ;; both) FTP_MODE="both" ;; *) FTP_MODE="local" ;; esac
   fi
-  if [ -n "$NEW_PASSWORD" ] && [ -z "$RESET_PASSWORD_USERS" ]; then
-    prompt_read "   Users whose passwords to reset (names, ALL, or Enter = skip resets): " RESET_PASSWORD_USERS
+  if [ "$cp_smb" = "yes" ] && [ "$SAMBA_GUEST_OK" != "yes" ]; then
+    ask "    Does the README allow Samba GUEST (no password) access?" "N" && SAMBA_GUEST_OK="yes"
   fi
-  prompt_read "4) Users required to change password at next login (space/comma-separated; Enter = none): " FORCE_CHANGE_USERS
-  prompt_read "5) Users README says CREATE as standard users (Enter = none): " README_CREATE_USERS
-  prompt_read "6) Users README says CREATE as admins (Enter = none): " README_CREATE_ADMINS
-  prompt_read "7) Users README says REMOVE completely (Enter = none): " README_REMOVE_USERS
-  prompt_read "8) Users README says LOCK/disable but keep (Enter = none): " README_LOCK_USERS
-  prompt_read "9) Required group memberships 'group:u1,u2;group2:u3' (Enter = none): " GROUP_SPECS
-  prompt_read "10) Unauthorized account handling during review ([D]elete+home / [L]ock / [P]rompt per user; Default P): " ua_in
-  case "${ua_in:-P}" in D|d) UNAUTHORIZED_ACTION="delete-home" ;; L|l) UNAUTHORIZED_ACTION="lock" ;; *) UNAUTHORIZED_ACTION="prompt" ;; esac
-
-  get_input "11) Required SERVICES/packages to KEEP (e.g. 'ssh apache2 vsftpd cups'; Enter = none)" KEEP_SERVICES ""
-  get_input "12) Extra Firewall PORTS to ALLOW (e.g. '22/tcp 80/tcp 443/tcp'; Enter = none)" UFW_ALLOW ""
-
-  ask "Is SSH explicitly required by the README?" "N" && SSH_REQUIRED="yes" || SSH_REQUIRED="no"
-  if [ "$SSH_REQUIRED" = "yes" ]; then
-    prompt_read "    SSH port [Default: 22]: " sp_in; SSH_PORT="${sp_in:-22}"
-    prompt_read "    SSH AllowUsers override if README specifies (Enter = use Authorized users/admins): " SSH_ALLOW_USERS_SPEC
+  if [ -z "$NEW_PASSWORD" ] && [ "$CLI_KEEP_PASSWORDS" != "yes" ]; then
+    echo -e "\n${Y}Every authorized user except you will get a new strong password (a common scoring item).${N}"
+    prompt_read "4) Password to give them (Enter = a different random password each, saved in /root/cp-ext-generated-passwords.txt): " NEW_PASSWORD
   fi
-  ask "Is Apache web server required?" "N" && REQ_APACHE="yes" || REQ_APACHE="no"
-  ask "Is Nginx web server required?" "N" && REQ_NGINX="yes" || REQ_NGINX="no"
-  ask "Is VSFTPD/FTP server required?" "N" && REQ_FTP="yes" || REQ_FTP="no"
-  if [ "$REQ_FTP" = "yes" ]; then
-    prompt_read "    FTP mode (local/anonymous/both) [Default: local]: " fm_in; FTP_MODE="${fm_in:-local}"
+  [ -n "$GROUP_SPECS" ] || prompt_read "5) Groups the README says to create or fill, as group:user1,user2;group2:user3 (Enter = none): " GROUP_SPECS
+  prompt_read "6) Software the README says to KEEP or INSTALL (e.g. 'thunderbird gimp'; Enter = none): " REQUIRED_SOFTWARE
+  if ask "7) Does the README have other specific instructions (lock users, firewall ports, password ages, files to keep)?" "N"; then
+    cp_readme_extras
   fi
-  ask "Is Samba file sharing required?" "N" && REQ_SAMBA="yes" || REQ_SAMBA="no"
-  if [ "$REQ_SAMBA" = "yes" ] && [ "$SAMBA_GUEST_OK" != "yes" ]; then
-    ask "    Does the README allow Samba GUEST/anonymous access?" "N" && SAMBA_GUEST_OK="yes"
-  fi
-  ask "Is MySQL/MariaDB database required?" "N" && REQ_MYSQL="yes" || REQ_MYSQL="no"
-  ask "Is PHP required?" "N" && REQ_PHP="yes" || REQ_PHP="no"
-  ask "Is remote desktop (XRDP/VNC) required?" "N" && REQ_REMOTE_ACCESS="yes" || REQ_REMOTE_ACCESS="no"
-
-  prompt_read "13) Extra PROHIBITED software from README (space/comma-separated; Enter = built-in list): " EXTRA_PROHIBITED
-  prompt_read "14) REQUIRED software/packages to install or keep (e.g. 'firefox wireshark'): " REQUIRED_SOFTWARE
-  prompt_read "15) Prohibited media extensions to auto-delete (e.g. 'mp3 mp4 ogg'; Enter = safe review list only): " PROHIBITED_MEDIA_EXTS
-  prompt_read "16) Directories/paths to PROTECT from deletion (e.g. '/srv/www /home/alice/work'; Enter = none): " PROTECTED_PATHS
-  prompt_read "17) Password Policy overrides 'MinLen MaxDays MinDays WarnDays History' (Enter = '12 90 7 14 5'): " PW_OVERRIDES
-  if [ -n "$PW_OVERRIDES" ]; then
-    read -r MIN_LEN MAX_DAYS MIN_DAYS WARN_DAYS PASSWORD_HISTORY <<< "$PW_OVERRIDES"
-  fi
-  MIN_LEN="${MIN_LEN:-12}"; MAX_DAYS="${MAX_DAYS:-90}"; MIN_DAYS="${MIN_DAYS:-7}"; WARN_DAYS="${WARN_DAYS:-14}"; PASSWORD_HISTORY="${PASSWORD_HISTORY:-5}"
-
-  read -rp "18) Run ALL hardening modules automatically after summary confirm? [Y/n]: " all_in </dev/tty
-  [[ "${all_in:-Y}" =~ ^[Yy] ]] && ALL_MODULES="yes" || ALL_MODULES="no"
-  if [ -z "$CLI_AGGRESSIVE" ]; then
-    read -rp "19) Auto-approve high-confidence destructive fixes (UID-0 backdoor accounts, prohibited snaps/flatpaks, ld.so.preload, malicious persistence)? [Y/n]: " ag_in </dev/tty
-    [[ "${ag_in:-Y}" =~ ^[Yy] ]] && AGGRESSIVE_AUTO="yes" || AGGRESSIVE_AUTO="no"
-  fi
-  FAST_MODE="yes"
-else
-  MIN_LEN=12; MAX_DAYS=90; MIN_DAYS=7; WARN_DAYS=14; PASSWORD_HISTORY=5
-  SSH_REQUIRED="${SSH_REQUIRED:-no}"
-  REQ_APACHE="no"; REQ_NGINX="no"; REQ_WEB="no"; REQ_LIGHTTPD="no"; REQ_CADDY="no"; REQ_FTP="no"; REQ_SAMBA="no"; REQ_MYSQL="no"; REQ_PHP="no"; REQ_REMOTE_ACCESS="no"
-  [ -z "$AUTHORIZED_USERS" ] && AUTHORIZED_USERS=$(awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd | tr '\n' ' ')
-  [ -z "$ADMIN_USERS" ] && ADMIN_USERS=$(for group in sudo admin; do getent group "$group" | cut -d: -f4 | tr ',' '\n'; done | sort -u | tr '\n' ' ')
-  ALL_MODULES="yes"; FAST_MODE="yes"
 fi
+
+KEEP_SERVICES=$(cp_lower_list "$KEEP_SERVICES")
+REQUIRED_SOFTWARE=$(cp_lower_list "$REQUIRED_SOFTWARE")
+EXTRA_PROHIBITED=$(cp_lower_list "$EXTRA_PROHIBITED")
+case "${PROHIBITED_MEDIA_EXTS,,}" in
+  none|no|off|keep) PROHIBITED_MEDIA_EXTS="" ;;
+  "") PROHIBITED_MEDIA_EXTS="$CP_DEFAULT_MEDIA" ;;
+esac
+
+# Without a typed user list nothing is deleted and no passwords change (pressing Enter is safe).
+CP_USERS_TYPED="no"; CP_ADMINS_TYPED="no"
+if [ -n "$CLI_USERS" ] || [[ "$CP_TYPED" == *" AUTHORIZED_USERS "* ]]; then CP_USERS_TYPED="yes"; fi
+if [ -n "$CLI_ADMINS" ] || [[ "$CP_TYPED" == *" ADMIN_USERS "* ]]; then CP_ADMINS_TYPED="yes"; fi
+if [ "$CP_USERS_TYPED" != "yes" ]; then
+  AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $(awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }' /etc/passwd 2>/dev/null)")
+  [ "$SELF_TEST" = "yes" ] || warn "No authorized-user list was typed: accounts are kept and passwords are not changed."
+  if [ "$CP_ADMINS_TYPED" != "yes" ]; then
+    ADMIN_USERS=$(normalize_list "$ADMIN_USERS $(for g in sudo admin; do getent group "$g" 2>/dev/null | cut -d: -f4 | tr ',' ' '; done)")
+  fi
+fi
+case "${CLI_UNLISTED,,}" in
+  lock*) UNAUTHORIZED_ACTION="lock" ;;
+  keep*|none) UNAUTHORIZED_ACTION="none" ;;
+  del*) UNAUTHORIZED_ACTION="delete-home" ;;
+esac
+if [ "$UNAUTHORIZED_ACTION" = "prompt" ]; then
+  if [ "$CP_USERS_TYPED" = "yes" ]; then UNAUTHORIZED_ACTION="delete-home"; else UNAUTHORIZED_ACTION="none"; fi
+fi
+CPX_BLANKET_RESET="no"
+if [ "$CP_USERS_TYPED" = "yes" ] && [ "$CLI_KEEP_PASSWORDS" != "yes" ] && [ -z "$RESET_PASSWORD_USERS" ]; then CPX_BLANKET_RESET="yes"; fi
+
+MIN_LEN="${MIN_LEN:-12}"; MAX_DAYS="${MAX_DAYS:-90}"; MIN_DAYS="${MIN_DAYS:-7}"; WARN_DAYS="${WARN_DAYS:-14}"; PASSWORD_HISTORY="${PASSWORD_HISTORY:-5}"
+SSH_REQUIRED="${SSH_REQUIRED:-no}"
+REQ_APACHE="no"; REQ_NGINX="no"; REQ_WEB="no"; REQ_LIGHTTPD="no"; REQ_CADDY="no"; REQ_FTP="no"; REQ_SAMBA="no"; REQ_MYSQL="no"; REQ_PHP="no"; REQ_REMOTE_ACCESS="no"
+REPAIR_APT_IF_BROKEN="yes"
+[ -n "$CLI_FULL_UPGRADE" ] && FULL_UPGRADE_POLICY="$CLI_FULL_UPGRADE"
+if [ "$STEP_BY_STEP" = "yes" ]; then ALL_MODULES="no"; FAST_MODE="no"; else ALL_MODULES="yes"; FAST_MODE="yes"; fi
 
 if ! [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$SSH_PORT" -lt 1 ] 2>/dev/null || [ "$SSH_PORT" -gt 65535 ] 2>/dev/null; then
   warn "Invalid SSH port '$SSH_PORT'; falling back to 22/tcp"
@@ -1196,6 +1279,7 @@ echo -e "${G}               STEP 0 SUMMARY REVIEW                ${N}"
 echo -e "${G}====================================================${N}"
 echo "Authorized Users     : $AUTHORIZED_USERS"
 echo "Authorized Admins    : $ADMIN_USERS"
+cp_preview_changes
 echo "Reset Passwords For  : ${RESET_PASSWORD_USERS:-none}"
 echo "Force Change Next    : ${FORCE_CHANGE_USERS:-none}"
 echo "Create Users/Admins  : Users=[${README_CREATE_USERS:-none}] Admins=[${README_CREATE_ADMINS:-none}]"
@@ -1211,7 +1295,7 @@ echo "Extension Pack       : auto-approve=$AGGRESSIVE_AUTO | samba-guest=$SAMBA_
 echo -e "${G}====================================================${N}"
 
 if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ]; then
-  read -rp "Proceed with Debian hardening using these settings? [Y/n]: " proc_in </dev/tty
+  read -rp "Forensics Questions answered and saved? Proceed with Debian hardening using these settings? [Y/n]: " proc_in </dev/tty
   [[ "${proc_in:-Y}" =~ ^[Yy] ]] || { echo "Aborted by user before changes."; exit 0; }
 fi
 
@@ -1403,14 +1487,13 @@ sec_passwords() {
       else
         targets="$RESET_PASSWORD_USERS"
       fi
-      if [ -n "$NEW_PASSWORD" ]; then
-        for u in $targets; do
-          [ "$u" = "${SUDO_USER:-}" ] && { warn "Preserving password of active sudo user '$u'"; continue; }
-          id "$u" >/dev/null 2>&1 && printf '%s:%s\n' "$u" "$NEW_PASSWORD" | chpasswd 2>/dev/null && log "Updated password for $u"
-        done
-      else
-        warn "No password entered in Step 0; skipping password resets."
-      fi
+      for u in $targets; do
+        [ "$u" = "${SUDO_USER:-}" ] && { warn "Preserving password of active sudo user '$u'"; continue; }
+        id "$u" >/dev/null 2>&1 || { warn "Password reset target does not exist: $u"; continue; }
+        ext_set_password "$u" "README asked for a password reset" || warn "Password reset failed for $u"
+      done
+    elif [ "${CPX_BLANKET_RESET:-no}" = "yes" ]; then
+      ext_reset_authorized_passwords
     fi
 
     set_kv "PASS_MAX_DAYS" "$MAX_DAYS" /etc/login.defs " "
@@ -1914,7 +1997,10 @@ sec_files() {
           [ -f "$f" ] || continue
           protected_path "$f" && continue
           rm -f -- "$f" && { echo "$(date +%s) $f" >> "$del_log"; log "Deleted README-prohibited .$ext file: $f"; }
-        done < <(find /home /root /tmp /var/tmp -xdev -type f -iname "*.$ext" -not -path '*/.cache/*' -not -path '*/.local/share/Trash/*' 2>/dev/null)
+        done < <(find /home /root /tmp /var/tmp -xdev -type f -iname "*.$ext" \
+          -not -name 'Forensics*' -not -name 'README*' \
+          -not -ipath '*/CyberPatriot*/*' -not -ipath '*/CyberPatriot*' \
+          -not -path '*/.cache/*' -not -path '*/.local/share/Trash/*' 2>/dev/null | sort -u)
       done
     else
       # Standard CyberPatriot audio/video/torrent media files in user folders only
@@ -1950,7 +2036,12 @@ sec_network() {
   if ask "Verify Debian APT repositories, clean /etc/hosts, configure DNS, and enforce UFW firewall?"; then
     if ! refresh_apt_metadata; then
       case "$REPAIR_APT_IF_BROKEN" in
-        yes|YES) repair_debian_official_sources || true ;;
+        yes|YES)
+          if getent hosts deb.debian.org >/dev/null 2>&1 || getent hosts security.debian.org >/dev/null 2>&1; then
+            repair_debian_official_sources || true
+          else
+            finding "apt-get update failed and the Debian mirrors do not resolve (no network?) - sources left unchanged"
+          fi ;;
         ask) ask_dangerous "APT update reported errors. Replace sources with official Debian repos after backup?" && repair_debian_official_sources || true ;;
       esac
     else
@@ -2002,7 +2093,7 @@ sec_network() {
 # ---------------------------------------------------------------------
 sec_scanner() {
   echo -e "\n${Y}=== Module 12: Rootkit & Malware Scanners ===${N}"
-  if ask "Run rootkit/malware scans (rkhunter, chkrootkit, clamscan)?"; then
+  if [ "${RUN_SCANNERS:-no}" = "yes" ] || { [ "$ALL_MODULES" != "yes" ] && ask "Run rootkit/malware scans (rkhunter, chkrootkit, clamscan)?" "N"; }; then
     local has_net="no"
     (ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1) && has_net="yes"
     for tool_pkg in "rkhunter:rkhunter" "chkrootkit:chkrootkit" "clamscan:clamav"; do
@@ -2326,12 +2417,19 @@ sec_upgrade() {
         fi
       done
       enable_required_services
-      DEBIAN_FRONTEND=noninteractive apt-get upgrade -y >> "$LOG" 2>&1 && log "Completed apt-get upgrade" || warn "apt-get upgrade failed"
-      DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y >> "$LOG" 2>&1 && log "Completed apt-get dist-upgrade" || warn "apt-get dist-upgrade failed"
-
-      for pkg in firefox firefox-esr chromium chromium-browser google-chrome-stable openssh-server openssh-client; do
-        installed_pkg "$pkg" && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade "$pkg" >> "$LOG" 2>&1 || true
-      done
+      if [ "${FOREGROUND_UPGRADE:-no}" = "yes" ] || [ "${STEP_BY_STEP:-no}" = "yes" ]; then
+        DEBIAN_FRONTEND=noninteractive apt-get upgrade -y >> "$LOG" 2>&1 && log "Completed apt-get upgrade" || warn "apt-get upgrade failed"
+        if [ "$FULL_UPGRADE_POLICY" = "yes" ]; then
+          DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y >> "$LOG" 2>&1 && log "Completed apt-get dist-upgrade" || warn "apt-get dist-upgrade failed"
+        fi
+        for pkg in firefox firefox-esr chromium chromium-browser google-chrome-stable openssh-server openssh-client; do
+          installed_pkg "$pkg" && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade "$pkg" >> "$LOG" 2>&1 || true
+        done
+      else
+        # Security-relevant packages now; everything else installs in the background after the run.
+        ext_quick_security_upgrades
+        ext_queue_background_upgrade "$FULL_UPGRADE_POLICY"
+      fi
 
       local auto_remv apkg
       auto_remv=$(apt-get -s autoremove 2>/dev/null | awk '/^(Remv|Purg) / {print $2}')
@@ -2386,11 +2484,20 @@ EOF
   "policies": {
     "PopupBlocking": {"Default": true, "Locked": true},
     "PasswordManagerEnabled": false,
+    "OfferToSaveLogins": false,
     "OfferToSaveLoginsDefault": false,
     "DisableSecurityBypass": {"SafeBrowsing": true, "InvalidCertificate": true},
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "SSLVersionMin": "tls1.2",
+    "HttpsOnlyMode": "force_enabled",
+    "EnableTrackingProtection": {"Value": true, "Locked": true, "Cryptomining": true, "Fingerprinting": true},
     "Preferences": {
       "browser.safebrowsing.malware.enabled": {"Value": true, "Status": "locked"},
       "browser.safebrowsing.phishing.enabled": {"Value": true, "Status": "locked"},
+      "browser.safebrowsing.downloads.enabled": {"Value": true, "Status": "locked"},
+      "dom.disable_open_during_load": {"Value": true, "Status": "locked"},
       "dom.security.https_only_mode": {"Value": true, "Status": "locked"},
       "xpinstall.whitelist.required": {"Value": true, "Status": "locked"}
     }
@@ -2408,7 +2515,7 @@ EOF
         [ -e "$fp" ] && finding "Shadowing executable found: $fp"
       done
     done
-    command -v dpkg >/dev/null 2>&1 && dpkg --verify 2>/dev/null | grep -v ' c ' | head -n 50 > /tmp/cp-notes/dpkg-verify.txt || true
+    [ "${FULL_AUDIT:-no}" = "yes" ] && command -v dpkg >/dev/null 2>&1 && { dpkg --verify 2>/dev/null | grep -v ' c ' | head -n 50 > /tmp/cp-notes/dpkg-verify.txt || true; }
     log "Applied Chromium/Chrome/Firefox security policies and ran persistence checks"
   fi
 }
@@ -2478,7 +2585,7 @@ sec_final_sweep() {
 
     mkdir -p /tmp/cp-notes
     (ss -lntup 2>/dev/null || netstat -lntup 2>/dev/null || true) > /tmp/cp-notes/final-listeners.txt
-    if command -v dpkg >/dev/null 2>&1; then
+    if [ "${FULL_AUDIT:-no}" = "yes" ] && command -v dpkg >/dev/null 2>&1; then
       dpkg --verify 2>/dev/null | head -n 200 > /tmp/cp-notes/dpkg-integrity-final.txt || true
     fi
     log "Completed final account, permission, firewall, sysctl, SSH, listener, and package-integrity sweep"
@@ -2623,6 +2730,7 @@ CPX_FAILS=0
 CPX_RAN="no"
 CPX_OUT=""
 CPX_CRON_SYS="no"
+CPX_PW_RESET_DONE=" "
 CPX_CYAN=$'\033[1;36m'
 AGGRESSIVE_AUTO="${AGGRESSIVE_AUTO:-yes}"
 SAMBA_GUEST_OK="${SAMBA_GUEST_OK:-no}"
@@ -3100,6 +3208,7 @@ ext_set_password() {
     return 1
   fi
   ext_change "accounts" "$u" "password reset" "$why"
+  case "$CPX_PW_RESET_DONE" in *" $u "*) ;; *) CPX_PW_RESET_DONE="$CPX_PW_RESET_DONE$u " ;; esac
   if [ "$gen" = "yes" ]; then
     ( umask 077; printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$u" "$pw" >> "$CPX_PWFILE" ) 2>/dev/null || true
     chmod 600 "$CPX_PWFILE" 2>/dev/null || true
@@ -3365,10 +3474,16 @@ ext_accounts() {
   done 3< /etc/shadow
 
   # Common/guessable passwords (checked locally with crypt(); nothing leaves the VM).
+  # Accounts that already received a new password in this run are skipped (keeps this step fast).
   if command -v perl >/dev/null 2>&1; then
-    echo "    Checking human accounts for common passwords (can take up to ~2 minutes)..."
-    weak_list=$(awk -F: 'NR == FNR { if ($3 >= 1000 && $3 < 65534) h[$1] = 1; next } ($1 in h) && $2 ~ /^[$]/ { print $1 ":" $2 }' /etc/passwd /etc/shadow 2>/dev/null | \
-      CPX_NP="${NEW_PASSWORD:-}" timeout 150 perl -e "$CPX_WEAK_PL" 2>/dev/null)
+    weak_list=$(CPX_SKIP="$CPX_PW_RESET_DONE" awk -F: '
+      BEGIN { n = split(ENVIRON["CPX_SKIP"], s, " "); for (i = 1; i <= n; i++) skip[s[i]] = 1 }
+      NR == FNR { if ($3 >= 1000 && $3 < 65534 && !($1 in skip)) h[$1] = 1; next }
+      ($1 in h) && $2 ~ /^[$]/ { print $1 ":" $2 }' /etc/passwd /etc/shadow 2>/dev/null)
+    if [ -n "$weak_list" ]; then
+      echo "    Checking the remaining human accounts for common passwords..."
+      weak_list=$(printf '%s\n' "$weak_list" | CPX_NP="${NEW_PASSWORD:-}" timeout 150 perl -e "$CPX_WEAK_PL" 2>/dev/null)
+    fi
     for u in $weak_list; do
       if ext_is_operator "$u"; then
         if [ -n "${NEW_PASSWORD:-}" ] && [ "$NEW_PASSWORD" != "NONE" ]; then
@@ -6160,16 +6275,27 @@ ext_grub() {
 # ---------------------------------------------------------------------
 # EXT 17: package integrity - reinstall packages whose system binaries were modified
 # ---------------------------------------------------------------------
+# Packages that own the binaries/libraries backdoors usually replace. Verifying only these keeps the
+# step to a few seconds; set CPX_FULL_VERIFY=yes to verify every installed package instead.
+CPX_VERIFY_PKGS="coreutils procps passwd login sudo openssh-server openssh-client openssh-sftp-server libpam-modules libpam-modules-bin libpam-runtime libpam0g util-linux bsdutils bash dash findutils grep sed gawk mawk net-tools iproute2 iputils-ping systemd systemd-sysv cron cron-daemon-common at libc-bin libc6 libcrypt1 libssl3 libssl3t64 libssl1.1 openssl tar gzip ncurses-bin hostname kmod lsof psmisc diffutils debianutils which mount e2fsprogs apt dpkg adduser ufw iptables nftables cups-daemon apache2-bin nginx-core vsftpd samba"
+
 ext_integrity() {
   command -v dpkg >/dev/null 2>&1 || return 0
-  echo -e "\n${CPX_CYAN}--- EXT: package file integrity (dpkg --verify, can take a few minutes) ---${N}"
+  echo -e "\n${CPX_CYAN}--- EXT: package file integrity (dpkg --verify on system binaries) ---${N}"
   local out line path pkg left
   local re_imp='^/(usr/)?(s?bin|lib/[^/]+/security|lib/security|lib/openssh|libexec|lib/sudo|lib/systemd/system)/|^/(usr/)?lib/[^/]+/lib(pam|crypt|c|nss_[a-z]+|ssl|crypto|audit|selinux|systemd)[.-]'
   local re_miss='^/(usr/)?s?bin/'
   local re_conf='[[:space:]]c[[:space:]]/'
-  local -a pkgs=()
+  local -a pkgs=() vpk=()
   local -A seen=()
-  out=$(timeout 300 dpkg --verify 2>/dev/null)
+  if [ "${CPX_FULL_VERIFY:-no}" = "yes" ]; then
+    out=$(timeout 300 dpkg --verify 2>/dev/null)
+  else
+    # shellcheck disable=SC2086
+    while IFS= read -r pkg; do [ -n "$pkg" ] && vpk+=("$pkg"); done < <(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' $CPX_VERIFY_PKGS 2>/dev/null | awk '$2 ~ /^ii/ { print $1 }')
+    [ "${#vpk[@]}" -gt 0 ] || return 0
+    out=$(timeout 120 dpkg --verify "${vpk[@]}" 2>/dev/null)
+  fi
   while IFS= read -r line <&3; do
     [ -n "$line" ] || continue
     path="${line##* }"
@@ -6542,9 +6668,10 @@ sec_ext_aggressive() {
   fi
   ext_init
   log "[EXT] auto-approve high-confidence destructive fixes: $AGGRESSIVE_AUTO | backups: $CPX_BACKUP_DIR | logs: $CPX_DIR"
-  for step in ext_accounts ext_suid_caps ext_pam ext_lockout_fallback ext_logindefs_extra ext_persistence ext_processes \
-              ext_hosts ext_ssh ext_ssh_sync ext_services_config ext_sysctl ext_coredumps ext_audit ext_display ext_gnome_locks \
-              ext_services_hygiene ext_ufw ext_packages ext_perms ext_grub ext_integrity; do
+  for step in ext_accounts ext_suid_caps ext_pam ext_lockout_fallback ext_logindefs_extra ext_pwquality_extra ext_persistence \
+              ext_processes ext_hosts ext_ssh ext_ssh_sync ext_services_config ext_sysctl ext_coredumps ext_audit ext_display \
+              ext_lightdm_extra ext_gnome_locks ext_firefox_prefs ext_services_hygiene ext_ufw ext_packages ext_perms ext_grub \
+              ext_integrity; do
     declare -F "$step" >/dev/null 2>&1 || continue
     "$step" || ext_fail "$step" "step reported an error"
   done
@@ -6650,6 +6777,7 @@ sec_ext_health() {
     else ext_hc "GRUB kernel command line is clean" PASS; fi
   fi
   ext_health_extra
+  declare -F ext_health_extra2 >/dev/null 2>&1 && ext_health_extra2
   echo "  Verification: $CPX_HC_PASS passed, $CPX_HC_FAIL failed  (report: $CPX_HEALTH_REPORT)"
   log "[EXT] verification: $CPX_HC_PASS passed, $CPX_HC_FAIL failed"
   return 0
@@ -6859,7 +6987,8 @@ ext_ssh_sync() {
               "StrictModes yes eq" "MaxSessions 10 max" "ClientAliveInterval 300 max" "ClientAliveCountMax 3 max0" \
               "LogLevel VERBOSE lvl" "MaxStartups 10:30:60 start" "PermitRootLogin no keep" "AllowTcpForwarding no keep" \
               "AllowAgentForwarding no keep" "PermitTunnel no keep" "GatewayPorts no keep" \
-              "KerberosAuthentication no keep" "GSSAPIAuthentication no keep"; do
+              "KerberosAuthentication no keep" "GSSAPIAuthentication no keep" "UseDNS no eq" \
+              "PubkeyAuthentication yes keep" "IgnoreUserKnownHosts yes keep"; do
     read -r key target kind <<< "$spec"
     lk="${key,,}"
     v=$(ext_ssh_eff "$lk")
@@ -7019,6 +7148,260 @@ ext_health_extra() {
   fi
   return 0
 }
+
+# ---------------------------------------------------------------------
+# EXT 20: new strong password for every README-authorized account
+# (called from the core password module; never touches the account running the script)
+# ---------------------------------------------------------------------
+ext_reset_authorized_passwords() {
+  local u uid n=0 re_num='^[0-9]+$'
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  ext_init
+  echo -e "\n${CPX_CYAN}--- EXT: new passwords for every authorized account ---${N}"
+  for u in $(normalize_list "${AUTHORIZED_USERS:-} ${ADMIN_USERS:-}"); do
+    [ -n "$u" ] && [ "$u" != "root" ] || continue
+    ext_is_operator "$u" && continue
+    inlist "$u" "${README_LOCK_USERS:-}" && continue
+    uid=$(getent passwd "$u" | cut -d: -f3)
+    [[ "$uid" =~ $re_num ]] || continue
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+    case "$CPX_PW_RESET_DONE" in *" $u "*) continue ;; esac
+    ext_set_password "$u" "README-authorized account given a new strong password" && n=$((n + 1))
+  done
+  log "[EXT] new passwords set for $n authorized account(s)"
+  if [ "$n" -gt 0 ] && [ -s "$CPX_PWFILE" ]; then
+    echo -e "${Y}[EXT] Generated passwords are saved in $CPX_PWFILE (root only).${N}"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 21: Firefox profile preferences - scorers read prefs.js in each profile
+# ---------------------------------------------------------------------
+CPX_FF_PREFS="dom.disable_open_during_load=true browser.safebrowsing.malware.enabled=true browser.safebrowsing.phishing.enabled=true browser.safebrowsing.downloads.enabled=true browser.safebrowsing.downloads.remote.block_potentially_unwanted=true browser.safebrowsing.downloads.remote.block_uncommon=true xpinstall.whitelist.required=true signon.rememberSignons=false privacy.donottrackheader.enabled=true privacy.trackingprotection.enabled=true dom.security.https_only_mode=true"
+CPX_FF_STOPPED="no"
+
+ext_ff_running() { pgrep -x 'firefox|firefox-esr|firefox-bin' >/dev/null 2>&1; }
+
+ext_ff_stop() {
+  local i
+  ext_ff_running || return 0
+  pkill -TERM -x 'firefox|firefox-esr|firefox-bin' >/dev/null 2>&1
+  for i in 1 2 3 4 5 6 7 8; do
+    ext_ff_running || break
+    sleep 1
+  done
+  ext_ff_running && pkill -KILL -x 'firefox|firefox-esr|firefox-bin' >/dev/null 2>&1
+  sleep 1
+  CPX_FF_STOPPED="yes"
+  return 0
+}
+
+# ext_ff_rewrite FILE PROFILE_DIR: drop the managed prefs, append the secure values (owner/mode kept).
+ext_ff_rewrite() {
+  local f="$1" d="$2" tmp kv names=""
+  for kv in $CPX_FF_PREFS; do names="$names ${kv%%=*}"; done
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  if [ -f "$f" ]; then
+    if ! CPX_FF_NAMES="$names" awk -v q='"' '
+      BEGIN { n = split(ENVIRON["CPX_FF_NAMES"], a, " "); for (i = 1; i <= n; i++) m[a[i]] = 1 }
+      {
+        s = $0
+        if (s ~ /^[ \t]*(user_)?pref[ \t]*[(][ \t]*"/) {
+          sub(/^[ \t]*(user_)?pref[ \t]*[(][ \t]*"/, "", s)
+          p = index(s, q)
+          if (p > 1 && (substr(s, 1, p - 1) in m)) next
+        }
+        print
+      }' "$f" > "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  fi
+  for kv in $CPX_FF_PREFS; do printf 'user_pref("%s", %s);\n' "${kv%%=*}" "${kv#*=}" >> "$tmp"; done
+  if [ -f "$f" ] && cmp -s "$tmp" "$f"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ -f "$f" ]; then
+    ext_backup "$f"
+    command -v chattr >/dev/null 2>&1 && chattr -ia -- "$f" 2>/dev/null
+    cat "$tmp" > "$f"
+  else
+    cat "$tmp" > "$f" && chmod 644 "$f" && chown --reference="$d" "$f" 2>/dev/null
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+ext_firefox_prefs() {
+  local h d f n=0
+  local -a profs=()
+  [ "${HARDEN_BROWSER:-yes}" = "no" ] && return 0
+  echo -e "\n${CPX_CYAN}--- EXT: Firefox profile settings (pop-up blocker, safe browsing, add-on warnings) ---${N}"
+  while IFS= read -r h <&4; do
+    for d in "$h"/.mozilla/firefox/*/ "$h"/snap/firefox/common/.mozilla/firefox/*/ "$h"/.var/app/org.mozilla.firefox/.mozilla/firefox/*/; do
+      [ -d "$d" ] && [ -f "${d}prefs.js" ] || continue
+      profs+=("${d%/}")
+    done
+  done 4< <(ext_homes)
+  if [ "${#profs[@]}" -eq 0 ]; then
+    log "[EXT:firefox] no Firefox profiles with prefs.js found"
+    return 0
+  fi
+  ext_ff_stop
+  for d in "${profs[@]}"; do
+    for f in "$d/prefs.js" "$d/user.js"; do
+      ext_ff_rewrite "$f" "$d" && n=$((n + 1))
+    done
+  done
+  if [ "$n" -gt 0 ]; then
+    ext_change "firefox" "${#profs[@]} profile(s)" "secure preferences written" "prefs.js + user.js: pop-ups blocked, safe browsing, add-on install warnings, HTTPS-only, no saved logins"
+  fi
+  if [ "$CPX_FF_STOPPED" = "yes" ]; then
+    echo -e "${Y}[EXT] Firefox was closed so its settings could be saved - reopen it after the script finishes.${N}"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 22: password-quality extras and a strong pam_unix hash
+# ---------------------------------------------------------------------
+ext_pwquality_extra() {
+  local f=/etc/security/pwquality.conf cp=/etc/pam.d/common-password tmp
+  echo -e "\n${CPX_CYAN}--- EXT: password quality extras and pam_unix hashing ---${N}"
+  if [ -d /etc/security ]; then
+    [ -f "$f" ] || : > "$f"
+    if ! grep -Eq '^[[:space:]]*gecoscheck[[:space:]]*=[[:space:]]*1' "$f" 2>/dev/null; then
+      ext_conf_set "$f" gecoscheck 1 && ext_change "pam" "$f" "gecoscheck = 1" "passwords may not contain the user's full name"
+    fi
+  fi
+  [ -f "$cp" ] && [ ! -L "$cp" ] || return 0
+  grep -Eq '^[[:space:]]*password[[:space:]].*pam_unix[.]so' "$cp" || return 0
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  awk '
+    /^[ \t]*password[ \t]/ && /pam_unix[.]so/ {
+      n = split($0, w, /[ \t]+/); out = ""; good = 0; weak = 0
+      for (i = 1; i <= n; i++) {
+        if (w[i] == "md5" || w[i] == "bigcrypt" || w[i] == "blowfish" || w[i] == "sha256") { weak = 1; continue }
+        if (w[i] == "sha512" || w[i] == "yescrypt") good = 1
+        if (w[i] != "") out = (out == "") ? w[i] : out " " w[i]
+      }
+      if (good && !weak) { print; next }
+      if (!good) out = out " sha512"
+      print out
+      next
+    }
+    { print }' "$cp" > "$tmp"
+  if [ -s "$tmp" ] && ! cmp -s "$tmp" "$cp"; then
+    ext_backup "$cp"
+    cat "$tmp" > "$cp"
+    ext_change "pam" "$cp" "pam_unix uses a strong password hash" "sha512/yescrypt on the pam_unix password line"
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 23: LightDM main file (some scorers only read /etc/lightdm/lightdm.conf)
+# ---------------------------------------------------------------------
+ext_lightdm_extra() {
+  local f=/etc/lightdm/lightdm.conf
+  [ -d /etc/lightdm ] || return 0
+  [ -L "$f" ] && return 0
+  echo -e "\n${CPX_CYAN}--- EXT: LightDM main configuration file ---${N}"
+  if [ ! -f "$f" ]; then
+    printf '[Seat:*]\n' > "$f" 2>/dev/null || return 0
+    chmod 644 "$f"
+    ext_change "display" "$f" "created" "secure greeter values in the main LightDM file"
+  fi
+  ext_ini_set "$f" "Seat:*" allow-guest false display
+  ext_ini_set "$f" "Seat:*" greeter-allow-guest false display
+  ext_ini_set "$f" "Seat:*" greeter-show-remote-login false display
+  ext_ini_set "$f" "Seat:*" greeter-show-manual-login true display
+  ext_ini_set "$f" "Seat:*" greeter-hide-users true display
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 24: fast security updates now, the full upgrade in the background
+# ---------------------------------------------------------------------
+CPX_QUICK_UPGRADE_PKGS="openssh-server openssh-client openssh-sftp-server sudo bash firefox firefox-esr thunderbird chromium chromium-browser google-chrome-stable libc6 libc-bin openssl libssl3 libssl3t64 libssl1.1 policykit-1 polkitd pkexec apache2 apache2-bin nginx nginx-core vsftpd proftpd-basic pure-ftpd samba samba-common-bin smbclient mysql-server mariadb-server postgresql bind9 isc-dhcp-server cups cups-daemon libpam-modules libpam-runtime passwd login util-linux ufw apparmor xz-utils liblzma5 git curl wget gnupg ca-certificates"
+CPX_BG_UPGRADE="no"
+CPX_BG_UPGRADE_FULL="no"
+CPX_BG_LOG="/var/log/cp-apt-upgrade.log"
+
+ext_quick_security_upgrades() {
+  local p
+  local -a pk=()
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  # shellcheck disable=SC2086
+  while IFS= read -r p; do [ -n "$p" ] && pk+=("$p"); done < <(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' $CPX_QUICK_UPGRADE_PKGS 2>/dev/null | awk '$2 ~ /^ii/ { print $1 }')
+  [ "${#pk[@]}" -gt 0 ] || return 0
+  echo "    Updating ${#pk[@]} security-relevant packages first (browsers, SSH, sudo, libc, OpenSSL, servers)..."
+  if DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade -o DPkg::Lock::Timeout=300 \
+       -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${pk[@]}" >> "${LOG:-/dev/null}" 2>&1; then
+    ext_change "apt" "${#pk[@]} security-relevant packages" "updated" "browsers, OpenSSH, sudo, libc, OpenSSL and installed servers"
+  else
+    ext_todo "apt" "Some security updates failed - run: sudo apt-get update && sudo apt-get upgrade"
+  fi
+  return 0
+}
+
+ext_queue_background_upgrade() {
+  CPX_BG_UPGRADE="yes"
+  CPX_BG_UPGRADE_FULL="${1:-no}"
+  log "[EXT] the full package upgrade will run in the background when the script finishes"
+}
+
+ext_start_background_upgrade() {
+  local cmd opts="-o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+  [ "$CPX_BG_UPGRADE" = "yes" ] || return 0
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  command -v apt-get >/dev/null 2>&1 || return 0
+  cmd="export DEBIAN_FRONTEND=noninteractive; apt-get $opts upgrade -y"
+  [ "$CPX_BG_UPGRADE_FULL" = "yes" ] && cmd="$cmd; apt-get $opts dist-upgrade -y"
+  cmd="$cmd; echo; echo CP_UPGRADE_DONE \$(date '+%F %T')"
+  echo "=== background package upgrade started $(date '+%F %T' 2>/dev/null) ===" > "$CPX_BG_LOG" 2>/dev/null
+  if command -v systemd-run >/dev/null 2>&1 && \
+     systemd-run --unit="cp-apt-upgrade-$$" --description="CyberPatriot background package upgrade" \
+       /bin/bash -c "($cmd) >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1; then
+    :
+  else
+    nohup setsid /bin/bash -c "($cmd) >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1 < /dev/null &
+  fi
+  ext_change "apt" "full package upgrade" "started in the background" "log: $CPX_BG_LOG"
+  echo -e "\n${Y}[EXT] The remaining package upgrades are installing in the BACKGROUND.${N}"
+  echo -e "${Y}      Keep working, but do not reboot or shut down until this shows CP_UPGRADE_DONE:${N}"
+  echo -e "${Y}      tail -f $CPX_BG_LOG${N}"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# Read-back checks for the items above (called from sec_ext_health)
+# ---------------------------------------------------------------------
+ext_health_extra2() {
+  local h d bad="" n=0
+  while IFS= read -r h <&4; do
+    for d in "$h"/.mozilla/firefox/*/ "$h"/snap/firefox/common/.mozilla/firefox/*/ "$h"/.var/app/org.mozilla.firefox/.mozilla/firefox/*/; do
+      [ -f "${d}prefs.js" ] || continue
+      n=$((n + 1))
+      grep -Eq '"dom[.]disable_open_during_load",[[:space:]]*false' "${d}prefs.js" && bad="$bad ${d%/}"
+    done
+  done 4< <(ext_homes)
+  if [ "$n" -gt 0 ]; then
+    if [ -z "$bad" ]; then ext_hc "Firefox pop-up blocker on in every profile ($n)" PASS
+    else ext_hc "Firefox pop-up blocker on in every profile" FAIL "$bad"; fi
+  fi
+  if [ -f /etc/pam.d/common-password ]; then
+    if grep -E '^[[:space:]]*password[[:space:]].*pam_unix[.]so' /etc/pam.d/common-password | grep -Eq '(^|[[:space:]])(sha512|yescrypt)([[:space:]]|$)'; then
+      ext_hc "pam_unix hashes passwords with sha512/yescrypt" PASS
+    else
+      ext_hc "pam_unix hashes passwords with sha512/yescrypt" FAIL "/etc/pam.d/common-password"
+    fi
+  fi
+  return 0
+}
 # ===================== END OF EXTENSION PACK (CPX) =====================
 
 # =====================================================================
@@ -7046,6 +7429,7 @@ sec_browser_and_audit
 sec_final_sweep
 sec_health
 sec_ext_health
+ext_start_background_upgrade
 
 echo -e "\n${G}====================================================${N}"
 echo -e "${G}   Debian MegaScript Hardening Complete!            ${N}"
@@ -7055,3 +7439,4 @@ echo "Extension changes   : /var/log/cp-ext/changes.tsv"
 echo "Manual checklist    : /var/log/cp-ext/manual-checklist.txt   <- review this next"
 echo "Verification report : /var/log/cp-ext/health.txt"
 [ -s /root/cp-ext-generated-passwords.txt ] && echo "Generated passwords : /root/cp-ext-generated-passwords.txt (root only)"
+[ "${CPX_BG_UPGRADE:-no}" = "yes" ] && echo "Background updates  : /var/log/cp-apt-upgrade.log (wait for CP_UPGRADE_DONE before rebooting)"

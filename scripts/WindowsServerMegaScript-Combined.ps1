@@ -11,8 +11,9 @@
   WindowsServerMegaScript - interactive CyberPatriot Windows Server hardening.
 
 .DESCRIPTION
-  Asks for the authorized administrators, standard users, required services, shares,
-  allowed ports, software to keep, time zone, and optional risk settings, then runs
+  Asks only README-specific questions (authorized administrators and users, new passwords,
+  groups, critical services, shares to keep, required software; ports, time zone and
+  password policy only when you say the README mentions them), then runs
   core and supplemental hardening for Windows Server 2016/2019/2022 member servers
   and Domain Controllers.
 
@@ -39,7 +40,8 @@
 
 .PARAMETER Password
   Secure password used to create missing authorized accounts and reset authorized
-  account passwords. Omit it to skip password changes.
+  account passwords. Omit it to give each authorized user a random strong password
+  (saved in C:\CP-Notes\generated-passwords.txt); add -KeepPasswords to leave them unchanged.
 
 .PARAMETER KeepIPv6
   Leaves IPv6 enabled. By default the interactive prompt asks, and unattended runs
@@ -74,6 +76,12 @@
 
 .PARAMETER StepByStep
   Prompts before running each hardening section instead of running all modules automatically.
+
+.PARAMETER KeepPasswords
+  Leaves the passwords of existing authorized users unchanged.
+
+.PARAMETER WaitForUpdates
+  Installs application updates before continuing instead of in the background.
 
 .PARAMETER SelfTest
   Shows the configuration and planned modules, then exits without changes.
@@ -114,6 +122,8 @@ param(
     [switch]$IISRequired,
     [switch]$FTPRequired,
     [switch]$StepByStep,
+    [switch]$KeepPasswords,
+    [switch]$WaitForUpdates,
     [string[]]$Users,
     [string[]]$Admins,
     [string[]]$Keep,
@@ -648,15 +658,111 @@ function Test-PasswordStrength {
     return [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = $problems }
 }
 
-function Set-LocalPasswordChecked {
-    param([string]$Name)
+# Random per-user passwords (used when no README password is typed). Each one is written to
+# C:\CP-Notes\generated-passwords.txt (Administrators only) BEFORE it is applied, so none is lost.
+# If a user is listed more than once, the LAST line is the current password.
+$script:CpPwFile = 'C:\CP-Notes\generated-passwords.txt'
+$script:CpRandomPasswords = $false
+$script:CpWeakPwAccepted = $false
+$script:CpAppUpdatesBg = $false
+$script:TypoEntries = @()
+$script:CpCreatedUsers = @()
+function New-CpRandomPassword([int]$Length = 20) {
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+=?@_-')
+    $all = -join $sets
+    $bytes = New-Object byte[] ($Length + 8)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $chars = New-Object 'System.Collections.Generic.List[char]'
+    for ($i = 0; $i -lt 4; $i++) { $set = $sets[$i]; $chars.Add($set[[int]$bytes[$i] % $set.Length]) }
+    for ($i = 4; $i -lt $Length; $i++) { $chars.Add($all[[int]$bytes[$i] % $all.Length]) }
+    return (-join ($chars | Sort-Object { Get-Random }))
+}
+
+function Save-CpRandomPassword([string]$User, [string]$Plain) {
     try {
-        Set-LocalUser -Name $Name -Password $sec -PasswordNeverExpires $false -ErrorAction Stop
-        & net.exe user $Name /passwordreq:yes 2>&1 | Out-Null
-        Info "Password reset for local account $Name"
+        $pwDir = Split-Path -Parent $script:CpPwFile
+        if (-not (Test-Path -LiteralPath $pwDir)) { New-Item -ItemType Directory -Path $pwDir -Force -ErrorAction Stop | Out-Null }
+        Add-Content -LiteralPath $script:CpPwFile -Value ("{0}  {1}  {2}" -f (Get-Date -Format 's'), $User, $Plain) -Encoding ASCII -ErrorAction Stop
+        & icacls.exe $script:CpPwFile /inheritance:r /grant:r '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' 2>&1 | Out-Null
         return $true
     } catch {
-        Warn "Password reset FAILED for $Name : $($_.Exception.Message)"
+        Warn "Could not record a new password for $User (left unchanged): $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Typed README password, or a new random one that is saved first. $null = do not change.
+function Get-CpPasswordFor {
+    param([string]$Name, [switch]$ForceRandom)
+    if ($sec -and -not $ForceRandom) { return $sec }
+    $plain = New-CpRandomPassword 20
+    if (-not (Save-CpRandomPassword $Name $plain)) { return $null }
+    return (ConvertTo-SecureString $plain -AsPlainText -Force)
+}
+
+function Get-CpAutoLogonUser {
+    try {
+        $wl = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction Stop
+        if ("$($wl.AutoAdminLogon)" -eq '1' -and $wl.DefaultUserName) { return ([string]$wl.DefaultUserName).Split('\')[-1] }
+    } catch {}
+    return ''
+}
+
+function Set-LocalPasswordChecked {
+    param([string]$Name)
+    $useSec = Get-CpPasswordFor $Name
+    if (-not $useSec) { return $false }
+    $recorded = -not $sec
+    try {
+        Set-LocalUser -Name $Name -Password $useSec -PasswordNeverExpires $false -ErrorAction Stop
+        & net.exe user $Name /passwordreq:yes 2>&1 | Out-Null
+        Info "Password reset for local account $Name$(if (-not $sec) { ' (random; see C:\CP-Notes\generated-passwords.txt)' })"
+        return $true
+    } catch {
+        $firstErr = $_.Exception.Message
+        if ($sec) {
+            # The typed password was refused (complexity/history policy): use a random strong one instead.
+            $rnd = Get-CpPasswordFor $Name -ForceRandom
+            if ($rnd) {
+                $recorded = $true
+                try {
+                    Set-LocalUser -Name $Name -Password $rnd -PasswordNeverExpires $false -ErrorAction Stop
+                    & net.exe user $Name /passwordreq:yes 2>&1 | Out-Null
+                    Info "Typed password was refused for $Name; set a random one instead (see C:\CP-Notes\generated-passwords.txt)"
+                    return $true
+                } catch {}
+            }
+        }
+        if ($recorded) { [void](Save-CpRandomPassword $Name '(NOT APPLIED - this account kept its old password)') }
+        Warn "Password reset FAILED for $Name : $firstErr"
+        return $false
+    }
+}
+
+function Set-CpAdPassword {
+    param($Identity, [string]$Sam)
+    $newSec = Get-CpPasswordFor $Sam
+    if (-not $newSec) { return $false }
+    $recorded = -not $sec
+    try {
+        Set-ADAccountPassword -Identity $Identity -Reset -NewPassword $newSec -ErrorAction Stop
+        return $true
+    } catch {
+        $firstErr = $_.Exception.Message
+        if ($sec) {
+            $rnd = Get-CpPasswordFor $Sam -ForceRandom
+            if ($rnd) {
+                $recorded = $true
+                try {
+                    Set-ADAccountPassword -Identity $Identity -Reset -NewPassword $rnd -ErrorAction Stop
+                    Info "Typed password was refused for $Sam; set a random one instead (see C:\CP-Notes\generated-passwords.txt)"
+                    return $true
+                } catch {}
+            }
+        }
+        if ($recorded) { [void](Save-CpRandomPassword $Sam '(NOT APPLIED - this account kept its old password)') }
+        Warn "AD password reset failed for ${Sam}: $firstErr"
         return $false
     }
 }
@@ -835,10 +941,10 @@ function Get-RequiredServiceCandidates {
             return @('FTPSVC', 'MSFTPSVC')
         }
         '^(SSH|OpenSSH|sshd)$' { return @('sshd') }
-        '^(RDP|Remote Desktop|Remote Desktop Services|Terminal Services|TermService)$' { return @('TermService') }
-        '^(SMB|SMB Server|Samba|LanmanServer|Server|File and Printer Sharing)$' { return @('LanmanServer') }
+        '^(RDP|Remote Desktop|Remote Desktop Protocol|Remote Desktop Services|RDS|Terminal Services|TermService)$' { return @('TermService') }
+        '^(SMB|SMB Server|SMB Sharing|Samba|LanmanServer|Server|File and Printer Sharing|File Sharing|Windows File Sharing|File Shares|Shares|Sharing)$' { return @('LanmanServer') }
         '^(SNMP|SNMP Service|Simple Network Management Protocol)$' { return @('SNMP', 'SNMPTRAP') }
-        '^(Print Spooler|Printer|Printing|Spooler)$' { return @('Spooler') }
+        '^(Print Spooler|Printer|Printers|Printing|Print|Print Server|Spooler)$' { return @('Spooler') }
         '^(WinRM|Windows Remote Management|WS-Management)$' { return @('WinRM') }
         '^(Remote Registry|RemoteRegistry)$' { return @('RemoteRegistry') }
         '^(Windows Event Log|Event Log|EventLog)$' { return @('EventLog') }
@@ -1037,13 +1143,8 @@ Write-Host "   Started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundCo
 # FORENSICS GATE
 # ---------------------------------------------------------------------
 if (-not $Force -and -not $SelfTest -and -not $AuditOnly) {
-    Write-Host "`n*** FORENSICS GATE ***" -ForegroundColor Red
-    Write-Host "Before running remediation scripts, confirm you have answered all Forensics Questions and set your Unique Identifier!" -ForegroundColor Yellow
-    while ($true) {
-        $fgated = Read-Host "Have you answered and saved ALL Forensics Questions on Desktop? Type YES to continue"
-        if ($fgated -and $fgated.Trim() -match '^(y|yes)$') { break }
-        Write-Host "Please answer Forensics Questions first, then type YES." -ForegroundColor Red
-    }
+    Write-Host "`nReminder: answer and SAVE every Forensics Question (and set your Unique Identifier) before you" -ForegroundColor Yellow
+    Write-Host "confirm the summary below - the script deletes users, files and programs they may ask about." -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------------------
@@ -1138,49 +1239,80 @@ $iisDetected  = [bool](Get-Service -Name W3SVC -ErrorAction SilentlyContinue)
 $ftpDetected  = [bool](Test-RequiredServiceInstalled 'FTP')
 $sshInstalled = (Test-Path "$env:ProgramData\ssh\sshd_config") -or [bool](Get-Service -Name sshd -ErrorAction SilentlyContinue)
 
-Write-Host "`nREADME-Variable Input Only (all universal security hardening runs automatically)." -ForegroundColor Cyan
+Write-Host "`nREADME questions only - everything else runs automatically." -ForegroundColor Cyan
 Write-Host "Detected roles/services: DC=$autoDC | RDP=$rdpDetected | IIS=$iisDetected | FTP=$ftpDetected | SSH=$sshInstalled" -ForegroundColor Gray
+if ($autoDC) { Write-Host "This server is a Domain Controller: users, admins and groups are managed in Active Directory." -ForegroundColor Yellow }
 
-$AuthUsersInput = if ($Users) { $Users } elseif (-not $Force -and -not $SelfTest) { Read-Host "Authorized STANDARD users (comma-separated, e.g. 'alice,bob'; Enter = none)" } else { "" }
+$AuthUsersInput = if ($Users) { $Users } elseif (-not $Force -and -not $SelfTest) { Read-Host "1) Authorized STANDARD users (comma-separated, e.g. 'alice,bob'; Enter = none)" } else { "" }
 $AuthorizedUsers = @(Split-CsvList $AuthUsersInput)
 
-$AuthAdminsInput = if ($Admins) { $Admins } elseif (-not $Force -and -not $SelfTest) { Read-Host "Authorized ADMINISTRATORS (comma-separated, e.g. 'admin1,admin2')" } else { "" }
+$AuthAdminsInput = if ($Admins) { $Admins } elseif (-not $Force -and -not $SelfTest) { Read-Host "2) Authorized ADMINISTRATORS (comma-separated, e.g. 'admin1,admin2')" } else { "" }
 $AuthorizedAdmins = @(Split-CsvList $AuthAdminsInput)
 
+$cpListsTyped = [bool](@($AuthorizedUsers).Count -gt 0 -or @($AuthorizedAdmins).Count -gt 0)
 $sec = if ($Password) {
     $Password
-} elseif (-not $Force -and -not $SelfTest) {
-    Read-Host "Unique password for account creation/resets (Enter = skip resets)" -AsSecureString
+} elseif ($cpListsTyped -and -not $KeepPasswords -and -not $Force -and -not $SelfTest) {
+    Write-Host "Every authorized user except you gets a new strong password (a common scoring item)." -ForegroundColor Yellow
+    Read-Host "3) Password to give them (Enter = a different random password each, saved in C:\CP-Notes\generated-passwords.txt)" -AsSecureString
 } else {
     $null
 }
 if ($sec -and $sec.Length -eq 0) { $sec = $null }
+# No typed password: authorized users get random strong passwords (-KeepPasswords skips this).
+$script:CpRandomPasswords = [bool](-not $sec -and $cpListsTyped -and -not $KeepPasswords -and -not $SelfTest)
 
 $PasswordResetUsers = @(Split-CsvList $ResetPasswordUsers)
-if ($sec -and -not $ResetPasswordUsers -and -not $Force -and -not $SelfTest -and ($AuthorizedUsers.Count + $AuthorizedAdmins.Count) -gt 1) {
-    $subsetPwResp = Read-Host "Users whose password to reset (comma-separated; Enter = ALL non-current authorized users)"
-    if (-not [string]::IsNullOrWhiteSpace($subsetPwResp)) {
-        $PasswordResetUsers = @(Split-CsvList $subsetPwResp)
-    }
-}
+$UsersToCreate = @()
 
-if (-not $Force -and -not $SelfTest) {
-    $UsersToCreateInput = Read-Host "Missing users/groups to CREATE (e.g. 'bob,sue:Remote Desktop Users'; Enter = none)"
-    $UsersToCreate = @(Split-CsvList $UsersToCreateInput)
-} else {
-    $UsersToCreate = @()
-}
-
-$GroupMembershipsInput = if ($GroupMemberships) { $GroupMemberships } elseif (-not $Force -and -not $SelfTest) { Read-Host "Required user:group memberships (e.g. 'alice:Remote Desktop Users'; Enter = none)" } else { "" }
+$GroupMembershipsInput = if ($GroupMemberships) { $GroupMemberships } elseif (-not $Force -and -not $SelfTest) { Read-Host "4) Groups the README says to create or fill, as user:group (e.g. 'alice:Accounting, bob:Remote Desktop Users'; Enter = none)" } else { "" }
 $RequiredGroupMemberships = @(Split-CsvList $GroupMembershipsInput)
 
-$KeepServicesInput = if ($Keep) { $Keep } elseif (-not $Force -and -not $SelfTest) { Read-Host "Required SERVICES to keep (e.g. 'DNS,DHCPServer,W3SVC,Spooler'; Enter = none)" } else { "" }
+$cpNonDefaultShares = @(Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { -not $_.Special -and $_.Name -notin @('IPC$','ADMIN$','C$','PRINT$','SYSVOL','NETLOGON') } | ForEach-Object { $_.Name })
+if (-not $Keep -and -not $Force -and -not $SelfTest) {
+    $cpRoles = @()
+    if ($autoDC) { $cpRoles += 'Active Directory + DNS (Domain Controller - always kept)' }
+    if ($rdpDetected) { $cpRoles += 'Remote Desktop (currently ON)' }
+    if ($iisDetected) { $cpRoles += 'IIS web server' }
+    if ($ftpDetected) { $cpRoles += 'FTP server' }
+    if ($sshInstalled) { $cpRoles += 'OpenSSH server' }
+    if ($cpNonDefaultShares.Count -gt 0) { $cpRoles += "file sharing ($($cpNonDefaultShares -join ', '))" }
+    $cpRoleMap = [ordered]@{ 'DNS' = 'DNS server'; 'DHCPServer' = 'DHCP server'; 'SNMP' = 'SNMP'; 'WsusService' = 'WSUS'; 'CertSvc' = 'Certificate Services'; 'IAS' = 'NPS/RADIUS' }
+    foreach ($cpRoleName in $cpRoleMap.Keys) {
+        if (($cpRoleName -ne 'DNS' -or -not $autoDC) -and (Get-Service -Name $cpRoleName -ErrorAction SilentlyContinue)) { $cpRoles += $cpRoleMap[$cpRoleName] }
+    }
+    if ("$((Get-Service -Name RemoteAccess -ErrorAction SilentlyContinue).Status)" -eq 'Running') { $cpRoles += 'Routing/VPN (RemoteAccess running)' }
+    $cpOtherSvc = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(MySQL|MariaDB|MSSQL|Apache|nginx|FileZilla|postgresql|Tomcat)' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+    if ($cpOtherSvc.Count -gt 0) { $cpRoles += "other servers: $($cpOtherSvc -join ', ')" }
+    Write-Host "Server roles / remote access on this machine: $(if ($cpRoles.Count -gt 0) { $cpRoles -join '; ' } else { 'none of the common ones' })" -ForegroundColor Cyan
+    Write-Host "Only the critical services you type are kept; the others are turned off." -ForegroundColor Cyan
+}
+$KeepServicesInput = if ($Keep) { $Keep } elseif (-not $Force -and -not $SelfTest) { Read-Host "5) Critical SERVICES from the README (e.g. 'RDP, IIS, FTP, DNS, DHCP, SMB, SSH, Printing' or service names; Enter = none)" } else { "" }
 $KeepServices = @(Expand-RequiredServiceList (Split-CsvList $KeepServicesInput))
 
-$KeepSharesInput = if ($KeepShares) { $KeepShares } elseif (-not $Force -and -not $SelfTest) { Read-Host "Required SMB SHARES to keep (comma-separated; Enter = none)" } else { "" }
+$KeepSharesInput = if ($KeepShares) { $KeepShares } elseif ($cpNonDefaultShares.Count -gt 0 -and -not $Force -and -not $SelfTest) { Read-Host "6) Shared folders here: $($cpNonDefaultShares -join ', '). Which must be KEPT per the README? (comma-separated; Enter = none)" } else { "" }
 $RequiredShares = @(Split-CsvList $KeepSharesInput)
 
-$AllowedPortsInput = if ($Ports) { $Ports } elseif (-not $Force -and -not $SelfTest) { Read-Host "Extra allowed inbound PORTS (e.g. '80,443,8080'; Enter = none)" } else { "" }
+$RequiredSoftwareInput = if ($RequiredSoftware) { $RequiredSoftware } elseif (-not $Force -and -not $SelfTest) { Read-Host "7) Software the README says to KEEP or INSTALL (e.g. 'Firefox, Notepad++, WinSCP'; Enter = none)" } else { "" }
+$ProhibitedSoftInput = if ($Prohibited) { $Prohibited } else { "" }
+$TimeZoneInput = if ($TimeZone) { $TimeZone } else { "" }
+$AllowedPortsInput = if ($Ports) { $Ports } else { "" }
+$PwOverridesInput = ""
+if (-not $Force -and -not $SelfTest -and (Confirm-Prompt "8) Does the README have other specific instructions (extra ports, prohibited programs, password policy, time zone, files to keep)?" $false)) {
+    Write-Host "   Enter = not mentioned in the README" -ForegroundColor DarkGray
+    $cpExtra = Read-Host "   Users whose passwords must be reset (comma-separated; Enter = every authorized user except you)"
+    if ($cpExtra) { $PasswordResetUsers = @(Split-CsvList $cpExtra) }
+    $cpExtra = Read-Host "   Extra PROHIBITED programs named in the README (hacking tools and games are removed anyway)"
+    if ($cpExtra) { $ProhibitedSoftInput = $cpExtra }
+    $cpExtra = Read-Host "   Extra inbound PORTS to allow (e.g. '80,443,53/udp')"
+    if ($cpExtra) { $AllowedPortsInput = $cpExtra }
+    $cpExtra = Read-Host "   Password policy 'MinLen MaxDays MinDays Lockout' (Enter = 14 60 1 5)"
+    if ($cpExtra) { $PwOverridesInput = $cpExtra }
+    $cpExtra = Read-Host "   Required TIME ZONE ID (e.g. 'Eastern Standard Time'; Enter = unchanged)"
+    if ($cpExtra) { $TimeZoneInput = $cpExtra }
+    $cpExtra = Read-Host "   Files or folders that must NOT be deleted (full paths, comma-separated)"
+    if ($cpExtra) { $KeepFiles = @(@($KeepFiles) + @(Split-CsvList $cpExtra) | Where-Object { $_ }) }
+}
 $AllowedPorts = @(Split-PortList $AllowedPortsInput)
 if ((Test-ExactAllowedPortFilter -AllowedSpecs $AllowedPorts -LocalPort '3389' -Protocol 6) -and (Get-Service -Name TermService -ErrorAction SilentlyContinue)) { $RDPRequired = $true }
 $configuredRdpPort = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name PortNumber -ErrorAction SilentlyContinue).PortNumber
@@ -1219,46 +1351,28 @@ foreach ($rolePort in @(
     }
 }
 
-$RequiredSoftwareInput = if ($RequiredSoftware) { $RequiredSoftware } elseif (-not $Force -and -not $SelfTest) { Read-Host "REQUIRED software to preserve (e.g. 'Chrome,Notepad++,WinSCP,7-Zip'; Enter = defaults)" } else { "" }
 $KeepSoftware = @(Split-CsvList $RequiredSoftwareInput)
-
-$ProhibitedSoftInput = if ($Prohibited) { $Prohibited } elseif (-not $Force -and -not $SelfTest) { Read-Host "Extra PROHIBITED software from README (e.g. 'Wireshark,Nmap'; Enter = built-in list)" } else { "" }
 $ExtraProhibited = @(Split-CsvList $ProhibitedSoftInput)
+$TimeZone = if ($TimeZoneInput) { $TimeZoneInput.Trim() } else { '' }
 
-$TimeZoneInput = if ($TimeZone) { $TimeZone } elseif (-not $Force -and -not $SelfTest) { Read-Host "Required TIME ZONE ID (e.g. UTC, Eastern Standard Time; Enter = unchanged)" } else { "" }
-$TimeZone = $TimeZoneInput.Trim()
-
-$IsDomainController = if (-not $Force -and -not $SelfTest) {
-    Confirm-Prompt "Is this server an Active Directory Domain Controller? (Auto-detected: $autoDC)" $autoDC
-} else {
-    $autoDC
-}
-$RDPRequired = if ($RDPRequired) { $true } elseif (-not $Force -and -not $SelfTest) { Confirm-Prompt "Is Remote Desktop (RDP) required by the README?" $false } else { $false }
-$IISRequired = if ($IISRequired) { $true } elseif ($iisDetected -and -not $Force -and -not $SelfTest) { Confirm-Prompt "IIS is installed. Is Web Server (IIS) required by the README?" $false } elseif (-not $Force -and -not $SelfTest) { Confirm-Prompt "Is Web Server (IIS) required by the README?" $false } else { $false }
-$FTPRequired = if ($FTPRequired) { $true } elseif ($ftpDetected -and -not $Force -and -not $SelfTest) { Confirm-Prompt "FTP service is installed. Is FTP required by the README?" $false } elseif (-not $Force -and -not $SelfTest) { Confirm-Prompt "Is FTP Service required by the README?" $false } else { $false }
-$OpenSSHRequired = if ($SSHRequired -or ('sshd' -in $KeepServices) -or (Test-ExactAllowedPortFilter -AllowedSpecs (Split-PortList $Ports) -LocalPort '22' -Protocol 6)) { $true } elseif ($sshInstalled -and -not $Force -and -not $SelfTest) { Confirm-Prompt "OpenSSH Server (sshd) is installed. Is SSH required by the README?" $false } else { $false }
-if ('W3SVC' -in $KeepServices) { $IISRequired = $true }
+# Domain Controller status is auto-detected (DomainRole / NTDS service).
+$IsDomainController = [bool]$autoDC
+# Required roles come from the critical-services answer (RDP, IIS, FTP, SSH, SMB ...).
+$RDPRequired = [bool]($RDPRequired -or ('TermService' -in $KeepServices))
+$IISRequired = [bool]($IISRequired -or ('W3SVC' -in $KeepServices))
+$FTPRequired = [bool]($FTPRequired -or ('FTPSVC' -in $KeepServices) -or ('MSFTPSVC' -in $KeepServices))
+$OpenSSHRequired = [bool]($SSHRequired -or ('sshd' -in $KeepServices) -or (Test-ExactAllowedPortFilter -AllowedSpecs $AllowedPorts -LocalPort '22' -Protocol 6))
 if ('WebDAV' -in $KeepServices -or 'Web-DAV-Publishing' -in $KeepServices -or 'WMSvc' -in $KeepServices) { $IISRequired = $true }
-if ('FTPSVC' -in $KeepServices -or 'MSFTPSVC' -in $KeepServices) { $FTPRequired = $true }
 if ($FTPRequired) { $KeepServices = Expand-RequiredServiceList (@($KeepServices) + 'FTP') }
-if ('TermService' -in $KeepServices) { $RDPRequired = $true }
 
 if ($IsDomainController) {
     $SMBSharingRequired = $true
     if (-not $Force -and -not $SelfTest) {
         Write-Host "[i] SMB sharing is required for a Domain Controller (SYSVOL/NETLOGON); keeping it enabled." -ForegroundColor Yellow
     }
-} elseif ($SmbRequired -or $RequiredShares.Count -gt 0 -or ('LanmanServer' -in $KeepServices)) {
-    $SMBSharingRequired = $true
-} elseif (-not $Force -and -not $SelfTest) {
-    $SMBSharingRequired = Confirm-Prompt "Is file/printer sharing or SMB access required by the README?" $false
 } else {
-    $SMBSharingRequired = $false
+    $SMBSharingRequired = [bool]($SmbRequired -or $RequiredShares.Count -gt 0 -or ('LanmanServer' -in $KeepServices))
 }
-
-$PwOverridesInput = if (-not $Force -and -not $SelfTest) {
-    Read-Host "Password policy overrides (MinLen MaxDays MinDays Lockout; Enter for 14 60 1 5)"
-} else { "" }
 
 # Aggressive, VM-safe defaults for universal settings (no redundant prompts)
 $script:FAST_MODE = $true
@@ -1287,7 +1401,7 @@ $AllowedPorts = @($AllowedPorts | ForEach-Object { $_.Trim() } | Where-Object { 
 $ExtraProhibited = @($ExtraProhibited | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $RequiredGroupMemberships = @($RequiredGroupMemberships | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $UsersToCreate = @($UsersToCreate | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-$KeepFiles = @($KeepFiles | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$KeepFiles = @($KeepFiles | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 $TimeZone = if ($TimeZone) { $TimeZone.Trim() } else { '' }
 $script:Aggressive = -not $Conservative
 
@@ -1323,6 +1437,21 @@ if ($PwOverridesInput) {
     if ($parts.Count -ge 4 -and [int]::TryParse($parts[3], [ref]$tmp)) { $Lockout = $tmp }
 }
 
+# A weak typed password is caught here, before anything changes.
+if ($sec -and -not $Force -and -not $SelfTest) {
+    $cpPwCheck = Test-PasswordStrength -Secure $sec -MinLength ([Math]::Max($MinLen, 12)) -Names (@(@($AuthorizedUsers) + @($AuthorizedAdmins) + @($current)) | Where-Object { $_ })
+    if (-not $cpPwCheck.Ok) {
+        Warn ("The password you typed is weak: " + ($cpPwCheck.Problems -join '; '))
+        $cpUseWeak = Read-Host "Use it anyway? (N = give each user a random strong password instead) [y/N]"
+        if ($cpUseWeak -and $cpUseWeak.Trim() -match '^(y|yes)$') {
+            $script:CpWeakPwAccepted = $true
+        } else {
+            $sec = $null
+            $script:CpRandomPasswords = [bool]($ListsProvided -and -not $KeepPasswords)
+        }
+    }
+}
+
 # Display Summary
 Write-Host "`n====================================================" -ForegroundColor Green
 Write-Host "               STEP 0 SUMMARY REVIEW                " -ForegroundColor Green
@@ -1334,7 +1463,9 @@ Write-Host "Authorized Admins    : $($AuthorizedAdmins -join ', ')"
 Write-Host "Keep Services        : $($KeepServices -join ', ')"
 Write-Host "Keep SMB Shares      : $($RequiredShares -join ', ')"
 Write-Host "Allowed Ports        : $($AllowedPorts -join ', ')"
-Write-Host "Password Reset Users : $(if ($PasswordResetUsers) { $PasswordResetUsers -join ', ' } else { 'All authorized (excluding current auto-login user)' })"
+$cpPwPlan = if ($PasswordResetUsers.Count -gt 0) { "only $($PasswordResetUsers -join ', ')" } elseif ($sec -or $script:CpRandomPasswords) { "every authorized user except $current" } else { '' }
+$cpPwHow = if ($sec) { 'the password you typed' } else { 'random, saved in C:\CP-Notes\generated-passwords.txt' }
+Write-Host "New Passwords        : $(if ($cpPwPlan) { "$cpPwPlan ($cpPwHow)" } else { 'none (passwords unchanged)' })"
 Write-Host "Group Memberships    : $(if ($RequiredGroupMemberships) { $RequiredGroupMemberships -join ', ' } else { 'None' })"
 Write-Host "Preserved Software   : $(if ($KeepSoftware) { $KeepSoftware -join ', ' } else { 'Standard Browsers/Apps' })"
 Write-Host "Time Zone            : $(if ($TimeZone) { $TimeZone } else { 'Unchanged' })"
@@ -1351,6 +1482,7 @@ Write-Host "====================================================" -ForegroundCol
 
 $builtin = @('Administrator','Guest','krbtgt','DefaultAccount','WDAGUtilityAccount')
 $script:TypoProtected = @()
+$script:TypoEntries = @()
 if ($ListsProvided) {
     $allAuth = @(@($AuthorizedUsers) + @($AuthorizedAdmins) | Where-Object { $_ } | Select-Object -Unique)
     $existingNames = @()
@@ -1369,6 +1501,7 @@ if ($ListsProvided) {
                 $maxDist = if ($w.Length -ge 5 -and $m.Length -ge 5) { 2 } else { 1 }
                 $near = ((Get-Levenshtein $w $m) -le $maxDist) -or ($w.Length -ge 4 -and $m.Length -ge 4 -and ($w.StartsWith($m, [StringComparison]::OrdinalIgnoreCase) -or $m.StartsWith($w, [StringComparison]::OrdinalIgnoreCase)))
                 if ($near -and $w -notin $script:TypoProtected) { $script:TypoProtected += $w }
+                if ($near -and $m -notin $script:TypoEntries) { $script:TypoEntries += $m }
             }
         }
         $removeText = if ($willRemove.Count -gt 0) { (@($willRemove | ForEach-Object { if ($_ -in $script:TypoProtected) { "$_ [PROTECTED: possible typo]" } else { $_ } })) -join ', ' } else { '(none)' }
@@ -1393,13 +1526,13 @@ if ($ListsProvided) {
         Write-Host "Accounts to DELETE             : $removeText" -ForegroundColor Yellow
         Write-Host "Admins losing admin rights     : $(if ($admDemote.Count -gt 0) { $admDemote -join ', ' } else { '(none)' })" -ForegroundColor Yellow
         Write-Host "SMB shares to REMOVE            : $(if ($shareRemove.Count -gt 0) { $shareRemove -join ', ' } else { '(none)' })" -ForegroundColor Yellow
-        if ($missingAuth.Count -gt 0) { Write-Host "Missing authorized accounts    : $($missingAuth -join ', ') (possible typo; created only with a password)" -ForegroundColor Red }
+        if ($missingAuth.Count -gt 0) { Write-Host "Accounts to CREATE (missing)   : $($missingAuth -join ', ')$(if ($script:TypoEntries.Count -gt 0) { " - NOT created, look like typos: $($script:TypoEntries -join ', ')" })" -ForegroundColor Red }
         Write-Host "Review these names against the README before continuing." -ForegroundColor Yellow
     }
 }
 
 if (-not $Force -and -not $SelfTest) {
-    $proceedResp = Read-Host "Proceed with aggressive hardening using these parameters? [Y/n]"
+    $proceedResp = Read-Host "Forensics Questions answered and saved? Proceed with hardening using these parameters? [Y/n]"
     if (-not [string]::IsNullOrWhiteSpace($proceedResp) -and $proceedResp.Trim() -notmatch '^(y|yes)$') {
         Write-Host "Aborted by user." -ForegroundColor Red
         exit
@@ -1442,9 +1575,12 @@ Section "0b. Pre-flight (Password Strength, Rollback Bundle, Service Accounts, C
 if ($sec) {
     $pwNames = @(@($AuthorizedUsers) + @($AuthorizedAdmins) | Where-Object { $_ })
     $pwCheck = Test-PasswordStrength -Secure $sec -MinLength ([Math]::Max($MinLen, 12)) -Names $pwNames
-    if (-not $pwCheck.Ok) {
-        Warn ("Supplied password rejected by pre-check ({0}). Skipping password resets/account creation." -f ($pwCheck.Problems -join '; '))
+    if (-not $pwCheck.Ok -and -not $script:CpWeakPwAccepted) {
+        Warn ("Supplied password rejected by pre-check ({0}). Using random strong passwords instead (C:\CP-Notes\generated-passwords.txt)." -f ($pwCheck.Problems -join '; '))
         $sec = $null
+        $script:CpRandomPasswords = [bool]($ListsProvided -and -not $KeepPasswords)
+    } elseif (-not $pwCheck.Ok) {
+        Warn ("Using the weak password you confirmed ({0})." -f ($pwCheck.Problems -join '; '))
     } else {
         Info "Supplied password passes length/complexity pre-check"
     }
@@ -1509,7 +1645,21 @@ try {
 # ---------------------------------------------------------------------
 Section "1. User Accounts & Group Memberships"
 
-if ($sec) {
+# Authorized accounts that do not exist yet are created (never a name flagged as a possible typo).
+if ($ListsProvided -and -not $SelfTest) {
+    foreach ($cpAuthName in @($AuthorizedUsers + $AuthorizedAdmins | Select-Object -Unique)) {
+        if (-not $cpAuthName -or $cpAuthName -in $builtin -or $cpAuthName -eq $current) { continue }
+        if ($cpAuthName -in $script:TypoEntries) { Warn "Not creating '$cpAuthName': its name is close to an existing account (possible typo)"; continue }
+        $cpExists = $true
+        try {
+            if ($IsDomainController -and $adModuleAvailable) { $cpExists = [bool](Get-ADUser -Filter "SamAccountName -eq '$cpAuthName'" -ErrorAction Stop) }
+            elseif (-not $IsDomainController) { $cpExists = [bool](Get-LocalUser -Name $cpAuthName -ErrorAction SilentlyContinue) }
+        } catch { $cpExists = $true }
+        if (-not $cpExists -and $cpAuthName -notin $UsersToCreate) { $UsersToCreate += $cpAuthName }
+    }
+}
+
+if ($sec -or ($UsersToCreate.Count -gt 0 -and -not $SelfTest)) {
     foreach ($item in $UsersToCreate) {
         $nu = $item
         $reqGroup = $null
@@ -1528,8 +1678,12 @@ if ($sec) {
         if ($IsDomainController -and $adModuleAvailable) {
             try {
                 if (-not (Get-ADUser -Filter "SamAccountName -eq '$nu'" -ErrorAction SilentlyContinue)) {
-                    New-ADUser -Name $nu -SamAccountName $nu -AccountPassword $sec -Enabled $true -PasswordNeverExpires $false -ChangePasswordAtLogon $true -ErrorAction Stop
-                    Info "Created requested AD user $nu; require password change at next logon"
+                    $nuSec = Get-CpPasswordFor $nu
+                    if (-not $nuSec) { throw "no password could be recorded for $nu" }
+                    try { New-ADUser -Name $nu -SamAccountName $nu -AccountPassword $nuSec -Enabled $true -PasswordNeverExpires $false -ChangePasswordAtLogon $true -ErrorAction Stop }
+                    catch { if (-not $sec) { [void](Save-CpRandomPassword $nu '(NOT APPLIED - account was not created)') }; throw }
+                    $script:CpCreatedUsers += $nu
+                    Info "Created AD user $nu; require password change at next logon$(if (-not $sec) { ' (random password in C:\CP-Notes\generated-passwords.txt)' })"
                 }
                 if ($reqGroup) {
                     if (-not (Get-ADGroup -Filter "SamAccountName -eq '$reqGroup'" -ErrorAction SilentlyContinue)) {
@@ -1545,10 +1699,14 @@ if ($sec) {
         } else {
             try {
                 if (-not (Get-LocalUser -Name $nu -ErrorAction SilentlyContinue)) {
-                    New-LocalUser -Name $nu -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
-                    net user $nu /logonpasswordchg:yes | Out-Null
+                    $nuSec = Get-CpPasswordFor $nu
+                    if (-not $nuSec) { throw "no password could be recorded for $nu" }
+                    try { New-LocalUser -Name $nu -Password $nuSec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null }
+                    catch { if (-not $sec) { [void](Save-CpRandomPassword $nu '(NOT APPLIED - account was not created)') }; throw }
+                    $script:CpCreatedUsers += $nu
+                    & net.exe user $nu /logonpasswordchg:yes 2>&1 | Out-Null
                     Add-LocalGroupMember -Group 'Users' -Member $nu -ErrorAction SilentlyContinue | Out-Null
-                    Info "Created requested local user $nu; require password change at next logon"
+                    Info "Created local user $nu; require password change at next logon$(if (-not $sec) { ' (random password in C:\CP-Notes\generated-passwords.txt)' })"
                 }
                 if ($reqGroup) {
                     if (-not (Get-LocalGroup -Name $reqGroup -ErrorAction SilentlyContinue)) {
@@ -1564,13 +1722,18 @@ if ($sec) {
         }
     }
 } elseif ($UsersToCreate.Count -gt 0) {
-    Warn "Skipped requested account creation because no password was provided. Supply -Password or rerun interactively with a unique password."
+    Warn "SelfTest: account creation skipped."
 }
 
 foreach ($gm in $RequiredGroupMemberships) {
     if ($gm -match ':') {
         $u = Normalize-Sam (($gm -split ':')[0].Trim())
         $g = Normalize-Sam (($gm -split ':')[1].Trim())
+        $cpKnownNames = @(@($AuthorizedUsers) + @($AuthorizedAdmins) + @($UsersToCreate))
+        if ($u -and $g -and $u -notin $cpKnownNames -and $g -in $cpKnownNames -and ($IsDomainController -or -not (Get-LocalUser -Name $u -ErrorAction SilentlyContinue))) {
+            $cpSwap = $u; $u = $g; $g = $cpSwap
+            Info "Read '$gm' as user '$u' in group '$g'"
+        }
         if (-not $u -or -not $g) {
             Warn "Skipping invalid group membership request '$gm'. Expected 'user:group'."
             continue
@@ -1722,16 +1885,17 @@ if ($IsDomainController -and $adModuleAvailable) {
         }
 
         if ($PasswordResetUsers.Count -gt 0) {
-            if (-not $sec) {
-                Warn "Skipped AD password resets because no password was provided."
+            if ($SelfTest) {
+                Warn "SelfTest: AD password resets skipped."
             } else {
                 foreach ($targetUser in $PasswordResetUsers) {
                     if ($targetUser -eq $current) { Warn "Skipped password reset for current auto-login user '$current'"; continue }
                     $u = Get-ADUser -Filter "SamAccountName -eq '$targetUser'" -ErrorAction SilentlyContinue
                     if ($u) {
-                        Set-ADAccountPassword -Identity $u -Reset -NewPassword $sec -ErrorAction SilentlyContinue
-                        Set-ADUser -Identity $u -PasswordNotRequired $false -PasswordNeverExpires $false -ErrorAction SilentlyContinue
-                        Info "Reset password, PasswordNotRequired=false, and PasswordNeverExpires=false for requested AD account $targetUser"
+                        if (Set-CpAdPassword $u $targetUser) {
+                            Set-ADUser -Identity $u -PasswordNotRequired $false -PasswordNeverExpires $false -ErrorAction SilentlyContinue
+                            Info "Reset password, PasswordNotRequired=false, and PasswordNeverExpires=false for requested AD account $targetUser"
+                        }
                     } else {
                         Warn "Requested password reset user '$targetUser' was not found in Active Directory"
                     }
@@ -1739,17 +1903,21 @@ if ($IsDomainController -and $adModuleAvailable) {
             }
         } else {
             if (Confirm-Prompt "Reset password for all authorized AD domain accounts (excluding current user '$current')?") {
-                if (-not $sec) {
-                    Warn "Skipped AD password resets because no password was provided."
+                if (-not $sec -and -not $script:CpRandomPasswords) {
+                    Warn "AD passwords left unchanged (no user list typed, or -KeepPasswords)."
                 } else {
+                    $cpAutoLogon = Get-CpAutoLogonUser
                     foreach ($u in Get-ADUser -Filter * | Where-Object { $_.Enabled }) {
                         $sam = $u.SamAccountName
                         if ($sam -eq $current -or $sam -in $builtin) { continue }
+                        if ($cpAutoLogon -and $sam -ieq $cpAutoLogon) { Warn "Skipped password reset for automatic-logon account '$sam'"; continue }
+                        if ($sam -in $script:CpCreatedUsers) { continue }
                         if ($sam -in $AuthorizedUsers -or $sam -in $AuthorizedAdmins) {
                             if ($sam -in $script:ServiceAccounts) { Warn "Skipped password reset for $sam (service logon account; pass -ResetPasswordUsers to force)"; continue }
-                            Set-ADAccountPassword -Identity $u -Reset -NewPassword $sec -ErrorAction SilentlyContinue
-                            Set-ADUser -Identity $u -PasswordNotRequired $false -PasswordNeverExpires $false -ErrorAction SilentlyContinue
-                            Info "Updated password, PasswordNotRequired=false, and PasswordNeverExpires=false for AD account $sam"
+                            if (Set-CpAdPassword $u $sam) {
+                                Set-ADUser -Identity $u -PasswordNotRequired $false -PasswordNeverExpires $false -ErrorAction SilentlyContinue
+                                Info "Updated password, PasswordNotRequired=false, and PasswordNeverExpires=false for AD account $sam"
+                            }
                         }
                     }
                 }
@@ -1761,18 +1929,23 @@ if ($IsDomainController -and $adModuleAvailable) {
     if ($IsDomainController -and -not $adModuleAvailable) {
         Warn "This server is a Domain Controller but the ActiveDirectory module is unavailable; skipping local SAM account remediation to avoid modifying domain accounts incorrectly."
     } else {
-    # Ensure missing authorized local accounts are created before group/secedit enforcement when a password is available.
-    if ($ListsProvided -and $sec) {
+    # Ensure missing authorized local accounts are created before group/secedit enforcement
+    # (normally already done at the start of this section; this is the fallback).
+    if ($ListsProvided -and -not $SelfTest) {
         foreach ($acct in @($AuthorizedUsers + $AuthorizedAdmins | Select-Object -Unique)) {
-            if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin) { continue }
+            if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin -or $acct -eq $current -or $acct -in $script:TypoEntries) { continue }
             if (Get-LocalUser -Name $acct -ErrorAction SilentlyContinue) { continue }
+            $acctSec = Get-CpPasswordFor $acct
+            if (-not $acctSec) { continue }
             try {
-                New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
-                net user "$acct" /logonpasswordchg:yes /passwordreq:yes /passwordchg:yes 2>$null | Out-Null
+                New-LocalUser -Name $acct -Password $acctSec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
+                $script:CpCreatedUsers += $acct
+                & net.exe user "$acct" /logonpasswordchg:yes /passwordreq:yes /passwordchg:yes 2>&1 | Out-Null
                 $targetGroup = if ($acct -in $AuthorizedAdmins) { 'Administrators' } else { 'Users' }
                 Add-LocalGroupMember -Group $targetGroup -Member $acct -ErrorAction SilentlyContinue
                 Info "Created missing authorized account $acct in $targetGroup"
             } catch {
+                if (-not $sec) { [void](Save-CpRandomPassword $acct '(NOT APPLIED - account was not created)') }
                 Warn "Could not create missing authorized account $acct : $($_.Exception.Message)"
             }
         }
@@ -1837,8 +2010,8 @@ if ($IsDomainController -and $adModuleAvailable) {
     }
 
     if ($PasswordResetUsers.Count -gt 0) {
-        if (-not $sec) {
-            Warn "Skipped local password resets because no password was provided."
+        if ($SelfTest) {
+            Warn "SelfTest: local password resets skipped."
         } else {
             foreach ($targetUser in $PasswordResetUsers) {
                 if ($targetUser -eq $current) { Warn "Skipped password reset for current auto-login user '$current'"; continue }
@@ -1852,18 +2025,21 @@ if ($IsDomainController -and $adModuleAvailable) {
         }
     } else {
         if (Confirm-Prompt "Reset password for all authorized local accounts (excluding current auto-login user '$current')?") {
-            if (-not $sec) {
-                Warn "Skipped local password resets because no password was provided."
+            if (-not $sec -and -not $script:CpRandomPasswords) {
+                Warn "Local passwords left unchanged (no user list typed, or -KeepPasswords)."
             } else {
+                $cpAutoLogon = Get-CpAutoLogonUser
                 foreach ($u in Get-LocalUser | Where-Object { $_.Enabled }) {
                     if ($u.Name -eq $current) { continue }
+                    if ($cpAutoLogon -and $u.Name -ieq $cpAutoLogon) { Warn "Skipped password reset for automatic-logon account '$($u.Name)'"; continue }
+                    if ($u.Name -in $script:CpCreatedUsers) { continue }
                     if ($u.Name -in $builtin -and -not ($u.Name -eq 'Administrator' -and -not $DisableBuiltinAdmin)) { continue }
                     if ($u.Name -in $AuthorizedUsers -or $u.Name -in $AuthorizedAdmins -or ($u.Name -eq 'Administrator' -and -not $DisableBuiltinAdmin)) {
                         if ($u.Name -in $script:ServiceAccounts) { Warn "Skipped password reset for $($u.Name) (service logon account; pass -ResetPasswordUsers to force)"; continue }
                         [void](Set-LocalPasswordChecked $u.Name)
                     }
                 }
-                Write-Host "[!] Password reset applied to authorized local accounts (preserved '$current')." -ForegroundColor Yellow
+                Write-Host "[!] Password reset applied to authorized local accounts (preserved '$current')$(if (-not $sec) { ' - random passwords are in C:\CP-Notes\generated-passwords.txt' })." -ForegroundColor Yellow
             }
         }
     }
@@ -3226,7 +3402,20 @@ if (Confirm-Prompt "Configure automatic Windows Updates, Browser Policies (Edge/
 
         $winget = Get-Command winget -ErrorAction SilentlyContinue
         $choco  = Get-Command choco -ErrorAction SilentlyContinue
-        if ($winget -and $appsToUpdate.Count -gt 0) {
+        if (-not $WaitForUpdates -and -not $StepByStep -and $appsToUpdate.Count -gt 0 -and ($winget -or $choco)) {
+            # The updates keep installing in the background while the rest of the script runs.
+            $cpAppLog = 'C:\CP-Notes\app-updates.log'
+            $cpAppParts = @(foreach ($item in $appsToUpdate) {
+                if ($winget) { "`"$($winget.Source)`" $($item.Action) --id $($item.Id) --exact --silent --disable-interactivity --accept-package-agreements --accept-source-agreements >> `"$cpAppLog`" 2>&1" }
+                else { "`"$($choco.Source)`" $($item.Action) $($item.Choco) -y --no-progress >> `"$cpAppLog`" 2>&1" }
+            })
+            $cpAppLine = ($cpAppParts -join ' & ') + " & echo CP_APP_UPDATES_DONE >> `"$cpAppLog`""
+            try {
+                Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/s', '/c', ('"' + $cpAppLine + '"')) -WindowStyle Hidden -ErrorAction Stop | Out-Null
+                $script:CpAppUpdatesBg = $true
+                Info "Started background updates for $(($appsToUpdate | ForEach-Object { $_.Name }) -join ', ') (log: $cpAppLog)"
+            } catch { Warn "Could not start background application updates: $($_.Exception.Message)" }
+        } elseif ($winget -and $appsToUpdate.Count -gt 0) {
             foreach ($item in $appsToUpdate) {
                 Show-Tick "Updating $($item.Name) via winget..."
                 try {
@@ -3647,7 +3836,7 @@ if (Confirm-Prompt "Prune non-standard SMB shares and preserve required shares?"
                     Warn "Over-permissive share ACL on '$($nds.Name)': Everyone/Authenticated Users has $($weakAcl[0].AccessRight) access!"
                 }
                 if (-not $SMBSharingRequired -and -not $Force) {
-                    $rmShareResp = Read-Host "SMB sharing is NOT marked required. Remove non-default share '$($nds.Name)' ($($nds.Path))? [Y/n]"
+                    $rmShareResp = if ($script:ALL_MODULES) { 'y' } else { Read-Host "SMB sharing is NOT marked required. Remove non-default share '$($nds.Name)' ($($nds.Path))? [Y/n]" }
                     if ([string]::IsNullOrWhiteSpace($rmShareResp) -or $rmShareResp.Trim() -match '^(y|yes)$') {
                         Remove-SmbShare -Name $nds.Name -Force -ErrorAction SilentlyContinue
                         Info "Removed unauthorized share $($nds.Name)"
@@ -3833,10 +4022,10 @@ if (Confirm-Prompt "Apply supplemental account, privileged-group, and security-o
         # Create authorized accounts that are missing, when a password was supplied.
         if ($ListsProvided -and $sec) {
             foreach ($acct in @($AuthorizedUsers + $AuthorizedAdmins | Select-Object -Unique)) {
-                if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin) { continue }
+                if ([string]::IsNullOrWhiteSpace($acct) -or $acct -in $builtin -or $acct -in $script:TypoEntries) { continue }
                 if (Get-LocalUser -Name $acct -ErrorAction SilentlyContinue) { continue }
                 try {
-                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires $false -ErrorAction Stop | Out-Null
+                    New-LocalUser -Name $acct -Password $sec -PasswordNeverExpires:$false -ErrorAction Stop | Out-Null
                     net user $acct /logonpasswordchg:yes | Out-Null
                     $targetGroup = if ($acct -in $AuthorizedAdmins) { 'Administrators' } else { 'Users' }
                     Add-LocalGroupMember -Group $targetGroup -Member $acct -ErrorAction SilentlyContinue
@@ -6747,6 +6936,7 @@ if (Get-Variable -Name CpxLedger -Scope Script -ErrorAction SilentlyContinue) {
 Write-Host "Rollback bundle        : $($script:RollbackDir)" -ForegroundColor Cyan
 Write-Host "Deleted-files log      : $($script:DeletedCsv)" -ForegroundColor Cyan
 Write-Host "Windows Update log     : C:\CP-Notes\wu-install.log (background install; reboot only after safe)" -ForegroundColor Cyan
+if ($script:CpAppUpdatesBg) { Write-Host "App updates log        : C:\CP-Notes\app-updates.log (background; wait for CP_APP_UPDATES_DONE before rebooting)" -ForegroundColor Cyan }
 if (Test-Path 'C:\CP-Notes\archives-to-review.txt') {
     Write-Host "Archives to review     : C:\CP-Notes\archives-to-review.txt" -ForegroundColor Cyan
 }
