@@ -4,10 +4,24 @@
 
 Each script is ONE self-contained file. Put the one file for your image on
 the image, run it, and answer a few questions from the README. Nothing else
-has to be downloaded.
+has to be downloaded to start. Package updates need network access.
 
 Only run these scripts on competition or practice images - never on your own
 computer. They make big system changes.
+
+  ************************************************************************
+   WHICH FILE TO RUN - pick exactly ONE of these 5 files:
+
+     Windows 10 or 11 ........... WindowsDesktopMegaScript.ps1
+     Windows Server (any) ....... WindowsServerMegaScript-Combined.ps1
+     Ubuntu ..................... UbuntuMegaScript.sh
+     Linux Mint ................. Mint_script.sh
+     Debian ..................... DebianMegaScriptog.sh
+
+   Do NOT run these two. They are old Server versions kept as backups:
+     WindowsServerMegaScript.ps1
+     WindowsServerMegaScript-v2.ps1
+  ************************************************************************
 
 
 ------------------------------------------------------------------------------
@@ -18,18 +32,24 @@ computer. They make big system changes.
   ------------------------------------  --------------------------------------
   Windows 10 or Windows 11              WindowsDesktopMegaScript.ps1
   Windows Server 2016 / 2019 / 2022     WindowsServerMegaScript-Combined.ps1
-    (also Domain Controllers)
+    (or newer; also Domain Controllers)
   Ubuntu 20.04 / 22.04 / 24.04          UbuntuMegaScript.sh
   Linux Mint 20 / 21 / 22 or LMDE       Mint_script.sh
   Debian 11 / 12 / 13                   DebianMegaScriptog.sh
 
   Not sure what the image is?
     Windows: press Windows key + R, type  winver  and press Enter.
+             If the window says "Windows Server", use the Server file.
+             Otherwise (Windows 10 or 11) use the Desktop file.
     Linux:   open a terminal and type  cat /etc/os-release
 
   Notes:
-    - WindowsServerMegaScript.ps1 and WindowsServerMegaScript-v2.ps1 are
-      older server versions. Use WindowsServerMegaScript-Combined.ps1.
+    - There are three files with "Server" in the name. Use ONLY
+      WindowsServerMegaScript-Combined.ps1 - it is the complete, current
+      version. WindowsServerMegaScript.ps1 and
+      WindowsServerMegaScript-v2.ps1 are old versions kept as backups;
+      ignore them.
+    - A Domain Controller is a Windows Server: use the Combined file.
     - If you start the Windows 10/11 script on a Server (or the Server script
       on Windows 10/11), it warns you and asks before it changes anything.
     - MintMark is a separate file and is not covered by this guide.
@@ -50,7 +70,20 @@ computer. They make big system changes.
        - programs the README says to keep or install
   3. Close Firefox and other browsers. The script closes Firefox anyway, so
      save anything that is open in it.
-  4. Take a VM snapshot if you can, so you can go back if something breaks.
+  4. Take a VM snapshot if competition rules allow it. Logs and settings
+     backups cannot restore deleted accounts, home directories or media.
+  5. For a preview with no hardening, use the file for your image and
+     replace these example names and services with your README values.
+     Run the command from the folder containing the script.
+       Windows PowerShell:
+         .\WindowsDesktopMegaScript.ps1 -SelfTest -Users alice -Admins bob -Keep SSH
+       Linux:
+         bash UbuntuMegaScript.sh --self-test --users "alice bob" --admins bob --keep ssh
+
+     The preview checks inputs and shows the plan. It is not a complete
+     simulation. For a separate evidence report, use -AuditOnly on Windows
+     or sudo bash UbuntuMegaScript.sh --audit-only on Linux. The script
+     prints the report path. Run each mode separately.
 
 
 ------------------------------------------------------------------------------
@@ -139,21 +172,29 @@ computer. They make big system changes.
  STEP 6 - ANSWERING THE QUESTIONS
 ------------------------------------------------------------------------------
 
-  The script only asks what it cannot find out by itself (about 6 to 8
-  questions). After you confirm the summary it runs on its own and asks
-  nothing else.
+  Check the image README before you approve any change. The normal
+  interactive run asks for confirmation once after the summary.
 
-  USERS - type names exactly as the README writes them, separated by commas
-  or spaces.
-      Windows: first question = standard users, second = administrators.
-      Linux:   first question = ALL authorized users (administrators too),
-               second = administrators only.
+  USERS
+    Windows uses comma-separated login names. Enter standard users first,
+    then administrators. An existing name can contain spaces. To add a new
+    account with spaces in its login name, create it manually first.
+    Linux accepts commas or spaces. Include every authorized account in
+    the first list, then enter only administrators in the second.
+    A partial list can cause real accounts to be deleted. If unsure, run
+    the preview first. On Linux, --unlisted lock keeps home directories.
 
-  PASSWORD - every authorized user except you gets a new password (this is
-  a common scoring item). Either type ONE new strong password for all of
-  them, or just press Enter: then each user gets their own random strong
-  password, saved in a file (see Step 7). The account you are logged in
-  with is never changed.
+  PASSWORDS
+    With a user list, Enter generates a different password per eligible
+    user. Use the hidden password prompt for a shared password only if the
+    README requires one. Avoid entering passwords on the command line.
+    The scripts skip automatic resets for the current Windows account or
+    the Linux user who invoked sudo. If you use su - instead, check the
+    lists carefully because the script cannot identify your desktop login.
+    On Windows, the scripts also protect detected service and automatic
+    logon accounts from automatic resets and deletion. Review these by hand.
+    Check for password problems manually. These scripts do not try logins
+    or guess passwords.
 
   CRITICAL SERVICES - the script first shows what is installed. Type every
   service the README says is needed:
@@ -162,6 +203,8 @@ computer. They make big system changes.
   Only those are kept and secured; the other services and server programs
   are turned off or removed. Press Enter if the README needs none.
   (Linux asks one extra question for FTP or Samba: anonymous/guest access.)
+  Linux: if the README needs remote desktop or screen sharing, also type
+  vnc or rdp - otherwise desktop sharing is switched off.
 
   GROUPS - only if the README says to create or fill a group:
       Windows: user:group           alice:Accounting, bob:Remote Desktop Users
@@ -180,21 +223,16 @@ computer. They make big system changes.
   zone, extra prohibited programs, users to lock, or files that must not
   be deleted. Answer y and it asks about each one (Enter skips an item).
 
-  SUMMARY - before changing anything the script shows who will be deleted,
-  who loses admin rights, which accounts are created and whose passwords
-  change. Check the names against the README, then:
-      - Enter or y = Forensics Questions are saved, start hardening
-      - n          = stop without changing anything (fix your answers and
-                     run it again)
+  SUMMARY
+    Review every planned deletion, new account, admin change, password
+    reset, required service and firewall port against the README.
+      - Type y or yes to confirm that forensics answers are saved and start.
+      - Enter, n or any other answer stops before hardening. Evidence files
+        and logs collected during setup can remain.
 
-  Good to know:
-    - Authorized users that do not exist yet are created automatically.
-    - If a name you typed looks like a typo of an existing account (you
-      typed "jonh" and "john" exists), the existing account is kept and the
-      typo is not created.
-    - Pressing Enter alone accepts the default. [Y/n] means the default is
-      yes, [y/N] means the default is no.
-
+    Double-check spellings. Some scripts flag similar names, and missing
+    accounts can be created automatically. Recheck all lists after a typo.
+    Unattended runs (-Force on Windows or -y on Linux) skip confirmation.
 
 ------------------------------------------------------------------------------
  STEP 7 - AFTER IT FINISHES
@@ -204,23 +242,28 @@ computer. They make big system changes.
      fix by itself - do those by hand.
        Windows: C:\CP-Notes\CP-Manual-Checklist.txt
        Linux:   /var/log/cp-ext/manual-checklist.txt
-  2. If you pressed Enter at the password question, write down the new
-     passwords:
+  2. Check the generated passwords file, even if you entered a password.
+     Windows can fall back to a generated password if the policy rejects
+     the one you entered.
        Windows: C:\CP-Notes\generated-passwords.txt
        Linux:   sudo cat /root/cp-ext-generated-passwords.txt
-                (Mint/Ubuntu may also use /root/cp_generated_passwords.txt)
-     If a user is listed more than once, the LAST line is the current
-     password. "NOT APPLIED" means that user kept the old password.
-  3. Updates keep installing in the BACKGROUND after the script ends, so the
-     script itself finishes fast. Do not restart until they are done:
+     Read the latest entry for each user. A password is recorded BEFORE
+     it is applied. "NOT APPLIED" marks a failed change. Check the logs
+     if the run was interrupted. Keep these files private.
+  3. If the script started background updates, check the newest run in
+     each log before rebooting.
        Linux:   sudo tail /var/log/cp-apt-upgrade.log
-                (done when the last line says CP_UPGRADE_DONE)
-       Windows: C:\CP-Notes\app-updates.log  (done at CP_APP_UPDATES_DONE)
-                C:\CP-Notes\wu-install.log   (Windows Update)
-     Then restart if the script says a restart is needed, and check that the
-     score went up and that the services the README needs still work.
-  4. Running the script again is fine (for example after fixing things by
-     hand).
+                CP_UPGRADE_DONE means success. For CP_UPGRADE_FAILED,
+                review the error and finish the updates manually.
+       Windows: C:\CP-Notes\app-updates.log
+                After CP_APP_UPDATES_STARTED, wait for CP_APP_UPDATES_DONE
+                or CP_APP_UPDATES_REVIEW. Review means at least one command
+                returned a nonzero status. Check which updates were missed.
+                Also check C:\CP-Notes\wu-install.log for Windows Update.
+     Verify required services, login access and the score after any reboot.
+  4. Before repeating a run, review the README again. Running the defaults
+     twice can reset passwords again. Use the keep-passwords switch below
+     to preserve existing passwords.
 
   Logs (what was changed):
     Windows 10/11 script:   C:\CP-Notes\MegaScript_Desktop.log
@@ -231,13 +274,21 @@ computer. They make big system changes.
     Linux:                  /var/log/cp_ubuntu_hardening.log  (Ubuntu)
                             /var/log/cp_mint_hardening.log    (Mint)
                             /var/log/cp_debian_hardening.log  (Debian)
-                            /var/log/cp-ext/changes.tsv       (every change)
+                            /var/log/cp-run.*/               (private reports per run)
+                            /var/log/cp-ext/changes.tsv       (extension changes)
                             /var/log/cp-ext/health.txt        (final check)
 
   Backups of changed settings and files:
     Windows: C:\CP-Notes\rollback-<date>  and  C:\CP-Notes\ext-backup-<date>
     Linux:   /var/backups/cp-ext-<date>
              (Debian: /var/backups/cp-rollback-<date>)
+
+  Files that were MOVED away, not deleted (web shells, phpinfo pages and
+  database dumps in web folders, setup files that hold passwords, backdoor
+  rules):
+    Windows: C:\CP-Notes\quarantine
+    Linux:   the ext-quarantine folder inside the Linux backup folder above
+  If the README needs one of them, copy it back.
 
 
 ------------------------------------------------------------------------------
@@ -250,7 +301,8 @@ computer. They make big system changes.
               powershell -ExecutionPolicy Bypass -File .\WindowsDesktopMegaScript.ps1 -KeepPasswords
 
   Linux:
-    --keep-passwords      do not give authorized users new passwords
+    --keep-passwords      skip password resets. Set passwords manually for
+                          any new accounts that need to sign in.
     --unlisted lock       LOCK accounts that are not in your user list
                           instead of deleting them (--unlisted keep = leave
                           them alone)
@@ -262,7 +314,8 @@ computer. They make big system changes.
     --step-by-step        ask before every section (slow)
 
   Windows:
-    -KeepPasswords        do not give authorized users new passwords
+    -KeepPasswords        preserve existing passwords. New users still
+                          need an initial password.
     -WaitForUpdates       install application updates before finishing
                           instead of in the background (slower)
     -StepByStep           ask before every section (slow)
@@ -272,25 +325,15 @@ computer. They make big system changes.
  TROUBLESHOOTING
 ------------------------------------------------------------------------------
 
-  Windows: "running scripts is disabled on this system"
-    Use the "If the easy way does not work" steps in Step 4. If it still
-    says scripts are disabled (by Group Policy):
-      Start > gpedit.msc > Computer Configuration > Administrative
-      Templates > Windows Components > Windows PowerShell >
-      "Turn on Script Execution" > Not Configured. Do the same under User
-      Configuration. Then type  gpupdate /force  in the Administrator
-      PowerShell and try again. (On a Domain Controller this can also come
-      from a domain GPO - check Group Policy Management.)
+  Windows: PowerShell, Group Policy or antivirus blocks the file
+    Leave security protections on. Verify the source and compare the
+    script with your trusted copy. Review the block in Windows Security
+    and follow competition rules. If still blocked, do the work manually.
 
-  Windows: "This script contains malicious content and has been blocked by
-  your antivirus software"
-    Windows Defender sometimes mistakes security scripts for malware.
-      1. Windows Security > Virus & threat protection > Manage settings >
-         turn OFF "Real-time protection".
-         (Server 2016: Settings > Update & Security > Windows Defender.)
-      2. Run the script again right away.
-      3. The script turns real-time protection back on. When it is done,
-         check that it is On again (switch it On yourself if it is not).
+  Linux: unknown option, invalid account list or missing value
+    Check spelling with bash UbuntuMegaScript.sh --help. Quote lists
+    containing spaces. Do not combine --keep-passwords with a password
+    or explicit reset list.
 
   Windows: the file is named ...ps1.txt
     Rename it so it ends in .ps1 (in File Explorer turn on View > File name
@@ -298,6 +341,12 @@ computer. They make big system changes.
 
   Windows: the window closed and you missed the result
     Read the logs listed in Step 7.
+
+  Windows: an uninstaller window opens and waits
+    Some programs ignore the silent-uninstall switch. Click through it
+    (Yes / Uninstall / Next). After 90 seconds the script stops that
+    uninstaller and moves on; the log then says to remove the program by
+    hand in Settings > Apps.
 
   Linux: "Permission denied" or "bad interpreter"
     Start it with  sudo bash <file>  instead of  ./<file> .
@@ -310,10 +359,9 @@ computer. They make big system changes.
     itself.
 
   You cannot find a password the script set
-    Look in the generated-passwords file from Step 7 (the last line for
-    that user). No file means either you typed a password yourself (then
-    that is the password for every authorized user) or no passwords were
-    changed.
+    Check Step 7 and the log. A failed save prevents the generated
+    password from being applied. Review failed or skipped accounts before
+    signing out.
 
   A service the README needs stopped working
     Turn it back on (Windows: services.msc; Linux: sudo systemctl enable

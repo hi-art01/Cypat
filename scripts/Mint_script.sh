@@ -21,12 +21,6 @@ case " $* " in *" --self-test "*|*" --help "*|*" -h "*) ;; *) if [ "$(id -u)" -n
 #   firewall and permission remediation with a change ledger in /var/log/cp-ext/.
 # =====================================================================
 
-# Root check deferred
-AUDIT_ONLY_REQUESTED="no"
-for arg in "$@"; do
-  [ "$arg" = "--audit-only" ] && AUDIT_ONLY_REQUESTED="yes"
-done
-
 # Never stop at package-manager dialogs (needrestart, ucf config merges, apt-listchanges pager).
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 APT_LISTCHANGES_FRONTEND=none
 OS_ID="unknown"; OS_ID_LIKE=""; OS_VERSION_ID="unknown"; OS_VERSION_CODENAME=""
@@ -39,26 +33,7 @@ if [ -r /etc/os-release ]; then
 fi
 APT="apt-get -y -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef"
 LOG="/var/log/cp_mint_hardening.log"
-SUMMARY="/tmp/summary.txt"
-FINDINGS="/tmp/cp_mint_findings.txt"
-BASELINE="/tmp/cp_mint_baseline.txt"
-TR2_REPORT="/tmp/cp_tr2_answer_key_report.txt"
-GUIDE_REPORT="/tmp/cp_guide_108_report.txt"
-README_REPORT="/tmp/cp_readme_wizard_report.txt"
-SCORE_GAP_REPORT="/tmp/cp_score_gap_report.txt"
-CHANGELOG="/tmp/cp_change_log.txt"
-PASSWORD_RECORD="/root/cp_generated_passwords.txt"
 PROTECTED_PATHS="/srv/ftp /var/ftp"
-if [ "$AUDIT_ONLY_REQUESTED" != "yes" ]; then
-  : > "$FINDINGS" 2>/dev/null || true
-  : > "$TR2_REPORT" 2>/dev/null || true
-  : > "$GUIDE_REPORT" 2>/dev/null || true
-  : > "$README_REPORT" 2>/dev/null || true
-  : > "$SCORE_GAP_REPORT" 2>/dev/null || true
-  : > "$CHANGELOG" 2>/dev/null || true
-  mkdir -p /tmp/cp-notes
-fi
-
 R=$'\033[1;31m'; G=$'\033[1;32m'; Y=$'\033[1;33m'; N=$'\033[0m'
 
 log()  { echo -e "${G}[+]${N} $1"; { echo "$(date +%T) [INFO] $1" >> "$LOG"; } 2>/dev/null || true; { echo "$(date +%T) [SCORE-LOG] $1" >> "$SUMMARY"; } 2>/dev/null || true; }
@@ -230,7 +205,7 @@ enable_required_services() {
 }
 
 normalize_list() {
-  echo "$1" | tr ',;\t\r\n' '     ' | tr -s ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+  printf '%s' "$1" | tr ',;\t\r\n' '     ' | tr -s ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
 ufw_rule_port_matches() {
@@ -1258,6 +1233,13 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --users|--admins|--keep|--ports|--password|--force-change|--media-exts|--unlisted)
+      if [[ -z "${2:-}" || "$2" == -* || "$2" =~ ^[[:space:],\;]+$ ]]; then
+        echo "Missing value for $1. See --help." >&2
+        exit 2
+      fi ;;
+  esac
+  case "$1" in
     -h|--help) cp_usage; exit 0 ;;
     -y|--yes|--non-interactive) NON_INTERACTIVE="yes"; ALL_MODULES="yes"; FAST_MODE="yes"; shift ;;
     --self-test) SELF_TEST="yes"; shift ;;
@@ -1265,13 +1247,13 @@ while [[ $# -gt 0 ]]; do
     --aggressive|--auto-approve) CLI_AGGRESSIVE="yes"; shift ;;
     --conservative|--no-auto-approve) CLI_AGGRESSIVE="no"; shift ;;
     --samba-guest) SAMBA_GUEST_OK="yes"; shift ;;
-    --users) CLI_USERS=$(echo "${2:-}" | tr ',;\t\r\n' '     ' | tr -s ' '); shift 2 2>/dev/null || shift ;;
-    --admins) CLI_ADMINS=$(echo "${2:-}" | tr ',;\t\r\n' '     ' | tr -s ' '); shift 2 2>/dev/null || shift ;;
-    --keep) CLI_KEEP=$(echo "${2:-}" | tr ',;\t\r\n' '     ' | tr -s ' '); shift 2 2>/dev/null || shift ;;
-    --ports) CLI_PORTS=$(echo "${2:-}" | tr ',;\t\r\n' '     ' | tr -s ' '); shift 2 2>/dev/null || shift ;;
-    --password) CLI_PASSWORD="${2:-}"; shift 2 2>/dev/null || shift ;;
-    --force-change) CLI_FORCE_CHANGE=$(normalize_list "${2:-}"); shift 2 2>/dev/null || shift ;;
-    --media-exts) CLI_MEDIA_EXTS=$(normalize_list "${2:-}"); shift 2 2>/dev/null || shift ;;
+    --users) CLI_USERS=$(normalize_list "$2"); shift 2 ;;
+    --admins) CLI_ADMINS=$(normalize_list "$2"); shift 2 ;;
+    --keep) CLI_KEEP=$(normalize_list "$2"); shift 2 ;;
+    --ports) CLI_PORTS=$(normalize_list "$2"); shift 2 ;;
+    --password) CLI_PASSWORD="${2:-}"; shift 2 ;;
+    --force-change) CLI_FORCE_CHANGE=$(normalize_list "${2:-}"); shift 2 ;;
+    --media-exts) CLI_MEDIA_EXTS=$(normalize_list "${2:-}"); shift 2 ;;
     --training-round2|--tr2) TRAINING_ROUND2="yes"; shift ;;
     --generic) TRAINING_ROUND2="no"; shift ;;
     --forensics-only) FORENSICS_ONLY="yes"; shift ;;
@@ -1282,10 +1264,26 @@ while [[ $# -gt 0 ]]; do
     --full-upgrade) CLI_FULL_UPGRADE="yes"; shift ;;
     --wait-for-upgrades|--foreground-upgrade) FOREGROUND_UPGRADE="yes"; shift ;;
     --keep-passwords) CLI_KEEP_PASSWORDS="yes"; shift ;;
-    --unlisted) CLI_UNLISTED="${2:-}"; shift 2 2>/dev/null || shift ;;
-    *) shift ;;
+    --unlisted) CLI_UNLISTED="${2:-}"; shift 2 ;;
+    *) echo "Unknown option or extra argument. See --help." >&2; exit 2 ;;
   esac
 done
+case "${CLI_UNLISTED,,}" in
+  ""|keep|none|lock|delete|delete-home) ;;
+  *) echo "--unlisted needs delete, lock or keep." >&2; exit 2 ;;
+esac
+if [[ "$SELF_TEST" == yes && ( "$AUDIT_ONLY" == yes || "${FORENSICS_ONLY:-no}" == yes ) ]]; then
+  echo "Run --self-test separately from audit and forensics modes." >&2
+  exit 2
+fi
+if [[ "$CLI_KEEP_PASSWORDS" == yes && ( -n "$CLI_PASSWORD" || -n "${CLI_PASSWORD_USERS:-}" ) ]]; then
+  echo "--keep-passwords conflicts with a password reset request." >&2
+  exit 2
+fi
+if [[ "$CLI_PASSWORD" == *$'\n'* || "$CLI_PASSWORD" == *$'\r'* ]]; then
+  echo "Passwords must fit on a single line." >&2
+  exit 2
+fi
 [ -n "$CLI_AGGRESSIVE" ] && AGGRESSIVE_AUTO="$CLI_AGGRESSIVE"
 
 if [ "$AUDIT_ONLY" = "yes" ]; then
@@ -1412,7 +1410,20 @@ fi
 # ---------------------------------------------------------------------
 if [ "$SELF_TEST" != "yes" ]; then
   [ "$EUID" -eq 0 ] || { echo "Error: Must be run with sudo/root permissions."; exit 1; }
-  mkdir -p /tmp/cp-notes
+fi
+if [ "$SELF_TEST" = "yes" ]; then
+  LOG=/dev/null
+  SUMMARY=/dev/null; FINDINGS=/dev/null; README_REPORT=/dev/null; CHANGELOG=/dev/null
+else
+  REPORT_DIR=$(mktemp -d /var/log/cp-run.XXXXXX) || { echo "Cannot create private report directory." >&2; exit 1; }
+  SUMMARY="$REPORT_DIR/summary.txt"
+  FINDINGS="$REPORT_DIR/cp_mint_findings.txt"
+  BASELINE="$REPORT_DIR/cp_mint_baseline.txt"
+  TR2_REPORT="$REPORT_DIR/cp_tr2_answer_key_report.txt"
+  GUIDE_REPORT="$REPORT_DIR/cp_guide_108_report.txt"
+  README_REPORT="$REPORT_DIR/cp_readme_wizard_report.txt"
+  SCORE_GAP_REPORT="$REPORT_DIR/cp_score_gap_report.txt"
+  CHANGELOG="$REPORT_DIR/cp_change_log.txt"
 fi
 
 if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ] && [ "$IGNORE_FORENSICS" != "yes" ]; then
@@ -1426,39 +1437,41 @@ fi
 # ---------------------------------------------------------------------
 # READ-ONLY FORENSICS & SCENARIO ASSISTANT HELPER
 # ---------------------------------------------------------------------
-echo -e "\n${Y}=== Forensics & Evidence Helper (Read-Only Scan) ===${N}"
-find /home /root /Desktop -name "Forensics*" -o -name "forensics*" 2>/dev/null | while read -r f; do
-  echo -e "${G}[+] Found Forensics File:${N} $f"
-  head -n 20 "$f" 2>/dev/null | sed 's/^/    /'
-done
-echo "Active Listening Network Services:"
-ss -tulpn 2>/dev/null | grep LISTEN | sed 's/^/    /'
+if [ "$SELF_TEST" != "yes" ]; then
+  echo -e "\n${Y}=== Forensics & Evidence Helper (Read-Only Scan) ===${N}"
+  find /home /root /Desktop -xdev -maxdepth 5 -type f -iname 'forensics*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    echo -e "${G}[+] Found Forensics File:${N} $f"
+    head -n 20 "$f" 2>/dev/null | sed 's/^/    /'
+  done
+  echo "Active Listening Network Services:"
+  ss -tulpn 2>/dev/null | grep LISTEN | sed 's/^/    /'
 
-# Capture a read-only baseline before remediation. This is useful for forensics and rollback decisions.
-{
-  echo "=== CyberPatriot Mint Baseline $(date -Is 2>/dev/null || date) ==="
-  echo "--- Human users ---"
-  awk -F: '$3>=1000 && $3<65534 {print $1":"$3":"$4":"$6":"$7}' /etc/passwd 2>/dev/null
-  echo "--- UID 0 accounts ---"
-  awk -F: '$3==0 {print $1":"$3":"$6":"$7}' /etc/passwd 2>/dev/null
-  echo "--- sudo/admin groups ---"
-  getent group sudo 2>/dev/null || true
-  getent group admin 2>/dev/null || true
-  echo "--- Recent logins ---"
-  last -n 25 2>/dev/null || true
-  echo "--- Listening ports ---"
-  ss -tulpn 2>/dev/null || true
-  echo "--- Running services ---"
-  systemctl list-units --type=service --state=running --no-legend 2>/dev/null || true
-  echo "--- Enabled services ---"
-  systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null || true
-  echo "--- Installed suspicious/common challenge packages ---"
-  dpkg-query -W -f='${Package} ${Version} ${db:Status-Abbrev}\n' 2>/dev/null | grep -Ei 'nmap|ophcrack|john|hydra|aircrack|wireshark|tshark|sqlmap|nikto|ettercap|telnet|rsh|tftp|ftp|samba|apache|nginx|mysql|mariadb|postgres|xrdp|vnc|teamviewer|anydesk|chromium|chrome|firefox' || true
-  echo "--- Cron jobs ---"
-  cat /etc/crontab 2>/dev/null || true
-  ls -la /etc/cron.d /var/spool/cron/crontabs 2>/dev/null || true
-} > "$BASELINE" 2>/dev/null || true
-echo "Read-only baseline saved to $BASELINE"
+  # Capture a read-only baseline before remediation. This is useful for forensics and rollback decisions.
+  {
+    echo "=== CyberPatriot Mint Baseline $(date -Is 2>/dev/null || date) ==="
+    echo "--- Human users ---"
+    awk -F: '$3>=1000 && $3<65534 {print $1":"$3":"$4":"$6":"$7}' /etc/passwd 2>/dev/null
+    echo "--- UID 0 accounts ---"
+    awk -F: '$3==0 {print $1":"$3":"$6":"$7}' /etc/passwd 2>/dev/null
+    echo "--- sudo/admin groups ---"
+    getent group sudo 2>/dev/null || true
+    getent group admin 2>/dev/null || true
+    echo "--- Recent logins ---"
+    last -n 25 2>/dev/null || true
+    echo "--- Listening ports ---"
+    ss -tulpn 2>/dev/null || true
+    echo "--- Running services ---"
+    systemctl list-units --type=service --state=running --no-legend 2>/dev/null || true
+    echo "--- Enabled services ---"
+    systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null || true
+    echo "--- Installed suspicious/common challenge packages ---"
+    dpkg-query -W -f='${Package} ${Version} ${db:Status-Abbrev}\n' 2>/dev/null | grep -Ei 'nmap|ophcrack|john|hydra|aircrack|wireshark|tshark|sqlmap|nikto|ettercap|telnet|rsh|tftp|ftp|samba|apache|nginx|mysql|mariadb|postgres|xrdp|vnc|teamviewer|anydesk|chromium|chrome|firefox' || true
+    echo "--- Cron jobs ---"
+    cat /etc/crontab 2>/dev/null || true
+    ls -la /etc/cron.d /var/spool/cron/crontabs 2>/dev/null || true
+  } > "$BASELINE" 2>/dev/null || true
+  echo "Read-only baseline saved to $BASELINE"
+fi
 
 # ---------------------------------------------------------------------
 # STEP 0: README DETAILS & SPECIFICS INPUT
@@ -1475,16 +1488,11 @@ get_input() {
     printf -v "$var_name" '%s' "$default_val"
     return
   fi
-  while true; do
-    printf '%s [Default: %s]: ' "$prompt" "$default_val" >/dev/tty
-    IFS= read -r val </dev/tty || val=""
-    [ -n "$val" ] && CP_TYPED="$CP_TYPED$var_name "
-    val="${val:-$default_val}"
-    if [ -n "$val" ]; then
-      printf -v "$var_name" '%s' "$val"
-      break
-    fi
-  done
+  printf '%s [Default: %s]: ' "$prompt" "${default_val:-none}" >/dev/tty
+  IFS= read -r val </dev/tty || exit 1
+  val=$(normalize_list "$val")
+  [ -n "$val" ] && CP_TYPED="$CP_TYPED$var_name "
+  printf -v "$var_name" '%s' "${val:-$default_val}"
 }
 
 AUTHORIZED_USERS="$CLI_USERS"
@@ -1554,23 +1562,57 @@ MAINTENANCE_TOOLS_POLICY="unspecified"
 
 local_interactive_users=$(awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd 2>/dev/null | tr '\n' ' ')
 [ -n "$local_interactive_users" ] && echo -e "${Y}Current UID>=1000 accounts found on system:${N} $local_interactive_users"
-show_state "All accounts with an interactive shell (including hidden/low UID accounts)" "awk -F: '\$7 !~ /(nologin|false|sync|shutdown|halt)\$/ {printf \"%s:uid=%s:home=%s:shell=%s\\n\", \$1, \$3, \$6, \$7}' /etc/passwd"
-show_state "Current sudo/admin/privileged group memberships" "getent group sudo; getent group admin; getent group adm; getent group docker; getent group lxd"
-show_state "Current listeners" "ss -lntup"
-show_state "Common installed/active services" "for x in ssh vsftpd apache2 nginx squid dovecot smbd mysql mariadb cups avahi-daemon bluetooth docker xrdp; do printf '%-16s ' \"\$x\"; systemctl is-active \"\$x\" 2>/dev/null || echo absent/inactive; done"
-show_state "Installed browsers" "dpkg -l | grep -Ei '^ii[[:space:]]+(firefox|chromium|chromium-browser|google-chrome)' || true; command -v firefox chromium chromium-browser google-chrome 2>/dev/null || true"
+if [ "$SELF_TEST" != "yes" ]; then
+  show_state "All accounts with an interactive shell (including hidden/low UID accounts)" "awk -F: '\$7 !~ /(nologin|false|sync|shutdown|halt)\$/ {printf \"%s:uid=%s:home=%s:shell=%s\\n\", \$1, \$3, \$6, \$7}' /etc/passwd"
+  show_state "Current sudo/admin/privileged group memberships" "getent group sudo; getent group admin; getent group adm; getent group docker; getent group lxd"
+  show_state "Current listeners" "ss -lntup"
+  show_state "Common installed/active services" "for x in ssh vsftpd apache2 nginx squid dovecot smbd mysql mariadb cups avahi-daemon bluetooth docker xrdp; do printf '%-16s ' \"\$x\"; systemctl is-active \"\$x\" 2>/dev/null || echo absent/inactive; done"
+  show_state "Installed browsers" "dpkg -l | grep -Ei '^ii[[:space:]]+(firefox|chromium|chromium-browser|google-chrome)' || true; command -v firefox chromium chromium-browser google-chrome 2>/dev/null || true"
+fi
 
-get_input "Enter ALL Authorized Users (space or comma-separated, e.g. 'alice, bob, charlie')" AUTHORIZED_USERS "${SUDO_USER:-mint}"
-get_input "Enter Authorized Administrators ONLY (space or comma-separated, e.g. 'alice')" ADMIN_USERS "${SUDO_USER:-mint}"
+get_input "Enter ALL Authorized Users (space or comma-separated, e.g. 'alice, bob, charlie')" AUTHORIZED_USERS "${SUDO_USER:-}"
+get_input "Enter Authorized Administrators ONLY (space or comma-separated, e.g. 'alice')" ADMIN_USERS "${SUDO_USER:-}"
 # Shows which accounts will be deleted/demoted so a typo is caught before anything changes.
+# Preserve low-UID accounts owned by installed services during user cleanup.
+ext_known_service_account() {
+  local u="$1" uid
+  uid=$(getent passwd "$u" 2>/dev/null | cut -d: -f3)
+  [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+  { [ "$uid" -ge 1 ] && [ "$uid" -lt 1000 ]; } || return 1
+  case "$u" in
+    daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody|_apt|messagebus|syslog|uuidd|tcpdump|tss|\
+    landscape|pollinate|sshd|fwupd-refresh|usbmux|dnsmasq|avahi|avahi-autoipd|colord|cups-pk-helper|cups-browsed|geoclue|gdm|Debian-gdm|lightdm|\
+    sddm|hplip|kernoops|pulse|rtkit|saned|speech-dispatcher|whoopsie|nm-openvpn|nm-openconnect|polkitd|statd|_rpc|rpc|ntp|ntpsec|_chrony|chrony|\
+    systemd-*|postgres|mysql|redis|bind|named|postfix|dovecot|dovenull|Debian-exim|Debian-snmp|snmp|tomcat*|jenkins|mongodb|memcache|nslcd|\
+    openldap|clamav|_flatpak|flatpak|sssd|libvirt-qemu|libvirt-dnsmasq|lxd|dhcpcd|gnome-initial-setup|nvidia-persistenced|ftp|vsftpd|proftpd|\
+    nginx|squid|proxy|debian-tor|privoxy|stunnel4|epmd|rabbitmq|elasticsearch|grafana|influxdb|prometheus|zabbix|nagios|munin|gitlab-runner|\
+    docker|containerd|vboxadd|cockpit-ws|cockpit-wsinstance|smmta|smmsp|opendkim|amavis|debian-spamd|unbound|mintupdate|xrdp|_laurel|dnsmasq-dhcp)
+      return 0 ;;
+  esac
+  return 1
+}
+
+cp_login_users() {
+  [ -r /etc/passwd ] || return 1
+  awk -F: '$1!="root" && (($3>=1000 && $3<65534) || $6 ~ /^\/home\// || ($3>0 && $7 ~ /(bash|dash|zsh|fish|sh)$/)) {print $1}' /etc/passwd | sort -u
+}
+
 cp_preview_changes() {
-  local u del="" dem="" verb="DELETE"
+  local u del="" dem="" missing="" verb="DELETE"
+  for u in $AUTHORIZED_USERS; do
+    if ! id "$u" >/dev/null 2>&1 && ! inlist "$u" "$missing"; then missing="$missing $u"; fi
+  done
+  echo "Accounts to CREATE   :${missing:- none}"
+  if [ -n "$missing" ] && [ "$CLI_KEEP_PASSWORDS" = "yes" ]; then
+    echo "Set passwords for newly created accounts manually after this run."
+  fi
   [ "$UNAUTHORIZED_ACTION" = "lock" ] && verb="LOCK  "
   if [ "$UNAUTHORIZED_ACTION" = "delete-home" ] || [ "$UNAUTHORIZED_ACTION" = "lock" ]; then
-    for u in $(awk -F: '$1 != "root" && (($3 >= 1000 && $3 < 65534) || index($6, "/home/") == 1) { print $1 }' /etc/passwd 2>/dev/null); do
+    while IFS= read -r u; do
       [ "$u" = "${SUDO_USER:-}" ] && continue
-      inlist "$u" "$AUTHORIZED_USERS $ADMIN_USERS" || del="$del $u"
-    done
+      inlist "$u" "$AUTHORIZED_USERS $ADMIN_USERS $README_LOCK_USERS" && continue
+      ext_known_service_account "$u" || del="$del $u"
+    done < <(cp_login_users)
   fi
   for u in $(for g in sudo admin; do getent group "$g" 2>/dev/null | cut -d: -f4 | tr ',' ' '; done | tr ' ' '\n' | sort -u); do
     [ -n "$u" ] && [ "$u" != "${SUDO_USER:-}" ] || continue
@@ -1596,12 +1638,12 @@ cp_lower_list() { normalize_list "${1,,}"; }
 cp_readme_extras() {
   local cp_x=""
   echo -e "\n${G}=== README special instructions (Enter = not mentioned in the README) ===${N}"
-  echo "Accounts that are not in your user list are already removed automatically."
+  echo "Use the lock list to keep an account but disable password login."
   prompt_read "Users the README says to LOCK/disable but keep: " README_LOCK_USERS
   prompt_read "Users the README says to DEMOTE from administrator: " README_DEMOTE_USERS
   prompt_read "Users that must change their password at next login: " cp_x
   [ -n "$cp_x" ] && FORCE_CHANGE_USERS="$cp_x"
-  prompt_read "Users whose passwords must be reset (names or ALL; Enter = every authorized user anyway): " RESET_PASSWORD_USERS
+  [ "$CLI_KEEP_PASSWORDS" = "yes" ] || prompt_read "Users whose passwords must be reset (names or ALL; Enter = every authorized user anyway): " RESET_PASSWORD_USERS
   prompt_read "Extra PROHIBITED software named in the README (hacking tools/games are removed anyway): " EXTRA_PROHIBITED
   prompt_read "Media types to delete (Enter = mp3 mp4 wav ogg avi mkv mov and similar; none = keep media): " cp_x
   [ -n "$cp_x" ] && PROHIBITED_MEDIA_EXTS="$cp_x"
@@ -1664,7 +1706,8 @@ if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ]; then
   fi
   if [ -z "$NEW_PASSWORD" ] && [ "$CLI_KEEP_PASSWORDS" != "yes" ]; then
     echo -e "\n${Y}Every authorized user except you will get a new strong password (a common scoring item).${N}"
-    prompt_read "Password to give them (Enter = a different random password each, saved in /root/cp-ext-generated-passwords.txt): " NEW_PASSWORD
+    IFS= read -rsp "Password to give them (Enter = a different random password each, saved in /root/cp-ext-generated-passwords.txt): " NEW_PASSWORD </dev/tty || exit 1
+    printf '\n' >/dev/tty
   fi
   [ -n "$GROUP_SPECS" ] || prompt_spec "Groups the README says to create or fill, as group:user1,user2;group2:user3 (Enter = none): " GROUP_SPECS ""
   [ -n "$REQUIRED_SOFTWARE" ] || prompt_read "Software the README says to KEEP or INSTALL (e.g. 'thunderbird gimp'; Enter = none): " REQUIRED_SOFTWARE
@@ -1692,6 +1735,10 @@ PROHIBITED_MEDIA_EXTS=$(normalize_list "$PROHIBITED_MEDIA_EXTS")
 CP_USERS_TYPED="no"; CP_ADMINS_TYPED="no"
 if [ -n "$CLI_USERS" ] || [[ "$CP_TYPED" == *" AUTHORIZED_USERS "* ]]; then CP_USERS_TYPED="yes"; fi
 if [ -n "$CLI_ADMINS" ] || [[ "$CP_TYPED" == *" ADMIN_USERS "* ]]; then CP_ADMINS_TYPED="yes"; fi
+if [[ "$AUTHORIZED_USERS $ADMIN_USERS" =~ [^[:alnum:]_.\$\ -] || " $AUTHORIZED_USERS $ADMIN_USERS" == *" -"* ]]; then
+  echo "Invalid account list. Enter only login names separated by spaces or commas." >&2
+  exit 2
+fi
 if [ "$CP_USERS_TYPED" != "yes" ]; then
   AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $(awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }' /etc/passwd 2>/dev/null)")
   [ "$SELF_TEST" = "yes" ] || warn "No authorized-user list was typed: accounts are kept and passwords are not changed."
@@ -1700,13 +1747,14 @@ if [ "$CP_USERS_TYPED" != "yes" ]; then
   fi
 fi
 case "${CLI_UNLISTED,,}" in
-  lock*) UNAUTHORIZED_ACTION="lock" ;;
-  keep*|none) UNAUTHORIZED_ACTION="none" ;;
-  del*) UNAUTHORIZED_ACTION="delete-home" ;;
+  lock) UNAUTHORIZED_ACTION="lock" ;;
+  keep|none) UNAUTHORIZED_ACTION="none" ;;
+  delete|delete-home) UNAUTHORIZED_ACTION="delete-home" ;;
 esac
 if [ "$UNAUTHORIZED_ACTION" = "prompt" ]; then
   if [ "$CP_USERS_TYPED" = "yes" ]; then UNAUTHORIZED_ACTION="delete-home"; else UNAUTHORIZED_ACTION="none"; fi
 fi
+[ "$CP_USERS_TYPED" = "yes" ] || UNAUTHORIZED_ACTION="none"
 CPX_BLANKET_RESET="no"
 if [ "$CP_USERS_TYPED" = "yes" ] && [ "$CLI_KEEP_PASSWORDS" != "yes" ] && [ -z "$RESET_PASSWORD_USERS" ]; then CPX_BLANKET_RESET="yes"; fi
 
@@ -1742,7 +1790,6 @@ KEEP_SERVICES=$(normalize_list "$KEEP_SERVICES $REQUIRED_SERVICES")
 REQUIRED_SOFTWARE=$(normalize_list "$REQUIRED_SOFTWARE $INSTALL_PACKAGES $UPDATE_PACKAGES")
 ADMIN_USERS=$(normalize_list "$ADMIN_USERS $README_CREATE_ADMINS $README_PROMOTE_USERS")
 AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $ADMIN_USERS $README_CREATE_USERS")
-AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $README_CREATE_USERS $README_CREATE_ADMINS")
 
 # Training Round 2 answer-key guardrails. These override generic assumptions only in the TR2 profile.
 if [ "$TRAINING_ROUND2" = "yes" ]; then
@@ -1835,7 +1882,7 @@ for s in $KEEP_SERVICES $REQUIRED_SOFTWARE; do
     squid|squid-proxy) REQ_PROXY="yes" ;;
     cockpit|cockpit-ws) REQ_COCKPIT="yes" ;;
     openvpn|openvpn-server|openvpn-client|openvpn-server@*|openvpn-client@*|openvpn@*|wireguard|wg-quick|wg-quick@*) REQ_VPN="yes" ;;
-    xrdp|xrdp-*) REQ_REMOTE_ACCESS="yes" ;;
+    xrdp|xrdp-*|rdp|remote-desktop|remotedesktop|*vnc*|vino*|gnome-remote-desktop|krfb) REQ_REMOTE_ACCESS="yes" ;;
     php|php[0-9]*|php*-fpm|libapache2-mod-php*) REQ_PHP="yes" ;;
   esac
 done
@@ -1889,10 +1936,11 @@ fi
 [ "$REQ_GRAFANA" = "yes" ] && KEPT_FAMILIES="$KEPT_FAMILIES grafana*"
 [ "$REQ_JENKINS" = "yes" ] && KEPT_FAMILIES="$KEPT_FAMILIES jenkins*"
 [ "$REQ_MINIO" = "yes" ] && KEPT_FAMILIES="$KEPT_FAMILIES minio*"
-[ "$REQ_REMOTE_ACCESS" = "yes" ] && KEPT_FAMILIES="$KEPT_FAMILIES xrdp xorgxrdp tigervnc* tightvncserver x11vnc"
+[ "$REQ_REMOTE_ACCESS" = "yes" ] && KEPT_FAMILIES="$KEPT_FAMILIES xrdp xorgxrdp tigervnc* tightvncserver x11vnc vino gnome-remote-desktop krfb"
 
 # Infer common inbound firewall rules for services explicitly required by the README.
 AUTO_UFW_ALLOW=""
+[ "$SSH_REQUIRED" = "yes" ] && AUTO_UFW_ALLOW="$AUTO_UFW_ALLOW ${SSH_PORT}/tcp"
 [ "$REQ_APACHE" = "yes" ] && AUTO_UFW_ALLOW="$AUTO_UFW_ALLOW 80/tcp 443/tcp"
 [ "$REQ_NGINX" = "yes" ] && AUTO_UFW_ALLOW="$AUTO_UFW_ALLOW 80/tcp 443/tcp"
 [ "$REQ_WEB" = "yes" ] && AUTO_UFW_ALLOW="$AUTO_UFW_ALLOW 80/tcp 443/tcp"
@@ -1988,8 +2036,8 @@ echo -e "${G}====================================================${N}"
 } > "$README_REPORT" 2>/dev/null || true
 
 if [ "$NON_INTERACTIVE" != "yes" ] && [ "$SELF_TEST" != "yes" ]; then
-  prompt_read "Forensics Questions answered and saved? Proceed with hardening using these parameters? [Y/n]: " proc_in
-  if [[ ! "${proc_in:-Y}" =~ ^[Yy] ]]; then
+  IFS= read -rp "Forensics answers saved and summary checked? Start hardening? [y/N]: " proc_in </dev/tty || exit 1
+  if [[ ! "${proc_in,,}" =~ ^(y|yes)$ ]]; then
     echo "Aborted by user."
     exit 0
   fi
@@ -2026,6 +2074,7 @@ if [ "$SELF_TEST" = "yes" ]; then
   }
 
   for candidate_pattern in $PROHIBITED_PKGS; do
+    command -v dpkg-query >/dev/null || break
     dpkg-query -W -f='${Package}\t${db:Status-Abbrev}\n' "$candidate_pattern" 2>/dev/null | awk '$2 ~ /^ii/ {print $1}' | while read -r inst_p; do
       if [ -n "$inst_p" ]; then
         if is_kept_pkg "$inst_p"; then
@@ -2061,7 +2110,6 @@ if [ "$SELF_TEST" = "yes" ]; then
   echo "   - Package Upgrades: apt-get update/upgrade; dist-upgrade/autoremove only by explicit approval"
   echo "   - Post-Run Health Check & System Verification Report"
   echo -e "\nSelf-test complete. Exiting without making modifications."
-  log "skipped: no network/changes in self-test"
   exit 0
 fi
 
@@ -2096,15 +2144,7 @@ sec_users() {
     for u in $README_REMOVE_USERS; do
       [ -n "$u" ] || continue
       if id "$u" >/dev/null 2>&1; then
-        if [ "$u" = "${SUDO_USER:-}" ]; then
-          warn "README removal list includes the account running sudo: $u"
-          ask_dangerous "Delete running account '$u' and its home because README explicitly requires removal?" || continue
-          pkill -KILL -u "$u" 2>/dev/null || true
-          userdel -r "$u" >/dev/null 2>&1 || deluser --remove-home "$u" >/dev/null 2>&1 || userdel -f -r "$u" >/dev/null 2>&1 || true
-        else
-          # ext_safe_userdel: never kills by a shared UID (UID-0 aliases) and never removes /root or shared homes.
-          ext_safe_userdel "$u" "README says remove" || true
-        fi
+        ext_safe_userdel "$u" "README says remove" || true
         if ! id "$u" >/dev/null 2>&1; then log "Removed README-unauthorized user $u including home"; record_change "Removed README user $u"; else warn "Could not fully remove $u"; fi
       else
         log "README removal target already absent: $u"
@@ -2113,6 +2153,7 @@ sec_users() {
 
     # Explicit README locks.
     for u in $README_LOCK_USERS; do
+      ext_is_operator "$u" && { warn "Skipping lock of current sudo account $u"; continue; }
       if id "$u" >/dev/null 2>&1; then
         passwd -l "$u" >/dev/null 2>&1 || usermod -L "$u" >/dev/null 2>&1 || true
         passwd -S "$u" 2>/dev/null | grep -Eq '^[^ ]+[[:space:]]+L' && log "Locked README-specified account $u" || warn "Lock state not confirmed for $u"
@@ -2126,9 +2167,6 @@ sec_users() {
         useradd -m -s /bin/bash "$u" && log "Created README standard user $u"
       fi
       AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $u")
-      if [ "$NEW_PASSWORD" != "NONE" ] && [ -n "$NEW_PASSWORD" ]; then
-        echo "$u:$NEW_PASSWORD" | chpasswd >/dev/null 2>&1 && { chage -d 0 "$u" 2>/dev/null || true; log "Set temporary password and forced next-login change for $u"; }
-      fi
     done
 
     # Create README administrators and merge into both authorized/admin lists.
@@ -2138,9 +2176,6 @@ sec_users() {
       AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $a")
       ADMIN_USERS=$(normalize_list "$ADMIN_USERS $a")
       id "$a" >/dev/null 2>&1 && usermod -aG sudo "$a" >/dev/null 2>&1 || true
-      if [ "$NEW_PASSWORD" != "NONE" ] && [ -n "$NEW_PASSWORD" ]; then
-        echo "$a:$NEW_PASSWORD" | chpasswd >/dev/null 2>&1 && { chage -d 0 "$a" 2>/dev/null || true; log "Set temporary password and forced next-login change for admin $a"; }
-      fi
     done
 
     # Ensure every authorized account named in the README exists. This remains prompted because
@@ -2151,9 +2186,6 @@ sec_users() {
         warn "Authorized README user '$u' does not exist."
         if ask "Create missing authorized user '$u'?" "Y"; then
           useradd -m -s /bin/bash "$u" && log "Created missing authorized user $u"
-          if [ "$NEW_PASSWORD" != "NONE" ] && [ -n "$NEW_PASSWORD" ]; then
-            echo "$u:$NEW_PASSWORD" | chpasswd >/dev/null 2>&1 && chage -d 0 "$u" 2>/dev/null || true
-          fi
         fi
       fi
     done
@@ -2161,7 +2193,6 @@ sec_users() {
     # Process legacy create-items syntax user or user:group.
     for item in $CREATE_ITEMS; do
       [ -n "$item" ] || continue
-      local u_name="${item%%:*}"
       if [[ "$item" == *":"* ]]; then
         local cu="${item%%:*}" cg="${item##*:}"
         getent group "$cg" >/dev/null || { addgroup "$cg" >/dev/null 2>&1 || groupadd "$cg"; log "Created group $cg"; }
@@ -2173,9 +2204,6 @@ sec_users() {
         id "$item" >/dev/null 2>&1 || { useradd -m -s /bin/bash "$item" && log "Created user $item"; }
         AUTHORIZED_USERS=$(normalize_list "$AUTHORIZED_USERS $item")
       fi
-      if [ "$NEW_PASSWORD" != "NONE" ] && [ -n "$NEW_PASSWORD" ]; then
-        echo "$u_name:$NEW_PASSWORD" | chpasswd >/dev/null 2>&1 && chage -d 0 "$u_name" 2>/dev/null || true
-      fi
     done
 
     # README group creation/membership requirements, e.g. marketing:tessa,gideon,elsie,delaney.
@@ -2186,6 +2214,7 @@ sec_users() {
       if id "$u" >/dev/null 2>&1; then usermod -aG sudo "$u" >/dev/null 2>&1 && log "Promoted README administrator $u"; fi
     done
     for u in $README_DEMOTE_USERS; do
+      ext_is_operator "$u" && { finding "Review your own sudo access manually: $u"; continue; }
       if id "$u" >/dev/null 2>&1; then
         for g in sudo admin; do getent group "$g" >/dev/null 2>&1 && gpasswd -d "$u" "$g" >/dev/null 2>&1 || true; done
         log "Demoted README standard user $u from sudo/admin"
@@ -2200,6 +2229,10 @@ sec_users() {
     while IFS= read -r u; do
       [ -n "$u" ] || continue
       warn "Non-root UID 0 account found: $u"
+      if [ "$UNAUTHORIZED_ACTION" != "delete-home" ] || inlist "$u" "$README_LOCK_USERS"; then
+        finding "Review UID 0 alias $u manually. Automatic deletion is off for this account."
+        continue
+      fi
       if inlist "$u" "$AUTHORIZED_USERS $ADMIN_USERS"; then finding "README-authorized account has UID 0 and needs manual review: $u"; continue; fi
       if ask_dangerous "Remove unauthorized UID 0 account '$u'?" auto; then
         ext_safe_userdel "$u" "unauthorized UID 0 account" || true
@@ -2213,6 +2246,7 @@ sec_users() {
       [ -n "$u" ] || continue
       [ "$u" = "root" ] && continue
       if inlist "$u" "$AUTHORIZED_USERS $ADMIN_USERS"; then continue; fi
+      if ext_is_operator "$u" || inlist "$u" "$README_LOCK_USERS"; then continue; fi
       if ext_known_service_account "$u"; then
         finding "Package service account $u has a login shell (not deleted; the Extension Pack sets nologin unless it is required)"
         continue
@@ -2226,10 +2260,6 @@ sec_users() {
         IFS= read -r ua_reply </dev/tty || ua_reply=""
         case "${ua_reply:-K}" in D|d) action="delete-home";; L|l) action="lock";; *) action="none";; esac
       fi
-      if [ "$u" = "${SUDO_USER:-}" ] && [ "$action" = "delete-home" ]; then
-        warn "Refusing automatic deletion of currently logged-in sudo account $u; use explicit README removal list if truly required."
-        action="none"
-      fi
       case "$action" in
         delete-home)
           ext_safe_userdel "$u" "unauthorized account (not in README)" || true
@@ -2241,7 +2271,7 @@ sec_users() {
           ;;
         *) finding "Unauthorized login-capable account retained for manual decision: $u" ;;
       esac
-    done < <(awk -F: '$1!="root" && (($3>=1000 && $3<65534) || $6 ~ /^\/home\// || ($3>0 && $7 ~ /(bash|dash|zsh|fish|sh)$/)) {print $1}' /etc/passwd | sort -u)
+    done < <(cp_login_users)
 
     # Exact administrator reconciliation. Only README admins retain sudo/admin membership.
     for g in sudo admin; do
@@ -2274,13 +2304,14 @@ sec_users() {
     # Blank hashes and weak legacy hashes.
     while IFS=: read -r u hash rest; do
       [ -n "$u" ] || continue
+      if ext_is_operator "$u" && [ -z "$hash" ]; then finding "Set a password for your own account $u now"; continue; fi
       [ -z "$hash" ] && { passwd -l "$u" >/dev/null 2>&1 || true; log "Locked empty-password account $u"; }
       [[ "$hash" =~ ^\$1\$ ]] && finding "Weak MD5 password hash detected for $u"
     done < /etc/shadow
-    if [ "$SSH_ROOT_LOGIN_POLICY" = "no" ]; then
+    if [ "$SSH_ROOT_LOGIN_POLICY" = "no" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
       passwd -l root >/dev/null 2>&1 && log "Locked direct root password login"
     else
-      log "Preserved root password login state because README policy selected '$SSH_ROOT_LOGIN_POLICY'"
+      finding "Preserved root login. Check the README and verify a working non-root sudo account before locking root."
     fi
   fi
 }
@@ -2303,16 +2334,12 @@ sec_passwords() {
       fi
       for u in $targets; do
         if ! id "$u" >/dev/null 2>&1; then warn "Password reset target does not exist: $u"; continue; fi
-        if [ "$u" = "${SUDO_USER:-}" ] && { [ "$NEW_PASSWORD" = "NONE" ] || [ -z "$NEW_PASSWORD" ]; }; then
-          warn "Kept the password of your own account $u (no password was typed)"
-          continue
-        fi
         ext_set_password "$u" "README asked for a password reset" || warn "Password reset failed for $u"
       done
     elif [ "${CPX_BLANKET_RESET:-no}" = "yes" ]; then
       ext_reset_authorized_passwords
     else
-      log "No README user list typed; existing passwords left unchanged"
+      log "No password resets requested"
     fi
 
     # Defaults for newly-created accounts plus existing human/root account aging.
@@ -2804,7 +2831,7 @@ sec_backdoor() {
 sec_files() {
   echo -e "\n${Y}=== Module 10: Prohibited Media & Archive Review ===${N}"
   if ask "Scan user locations for media, archives, installers, and torrents?"; then
-    local report="/tmp/cp-prohibited-files.txt" ext f
+    local report="$REPORT_DIR/cp-prohibited-files.txt" ext f
     : > "$report"
 
     # README-declared prohibited extensions are authoritative. Remove only those automatically after confirmation.
@@ -2867,15 +2894,6 @@ sec_network() {
     grep -RhsE '^[[:space:]]*(deb |URIs:|Enabled:)' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | sed 's/^/    /' || true
 
     if [ "$FIREWALL_REQUIRED" = "yes" ]; then
-      # Required services are translated into common inbound rules only when the README inputs require them.
-      [ "$SSH_REQUIRED" = "yes" ] && UFW_ALLOW=$(normalize_list "$UFW_ALLOW ${SSH_PORT}/tcp")
-      if [ "$REQ_FTP" = "yes" ]; then UFW_ALLOW=$(normalize_list "$UFW_ALLOW 21/tcp"); fi
-      if [ "$REQ_APACHE" = "yes" ] || [ "$REQ_NGINX" = "yes" ]; then
-        # Do not guess HTTP/HTTPS if the user already provided explicit ports; otherwise offer the common pair.
-        if ! echo " $UFW_ALLOW " | grep -Eq ' (80/tcp|443/tcp) '; then
-          if ask "Web service is required. Allow standard HTTP/HTTPS ports 80/tcp and 443/tcp?" "Y"; then UFW_ALLOW=$(normalize_list "$UFW_ALLOW 80/tcp 443/tcp"); fi
-        fi
-      fi
       if ensure_ufw_active; then log "Verified UFW active with README allow/deny rules"; else warn "UFW could not be verified active"; fi
 
       # Existing rules can be business-critical. Only prune when the competitor explicitly requests it.
@@ -3826,9 +3844,8 @@ sec_training_round2_exact() {
   echo "The prior 20/27 screenshot implies four non-forensics gaps: faillock, UFW, vsftpd update, anonymous-only FTP." >> "$SCORE_GAP_REPORT"
 
   # 1) Unauthorized jonas removed, including home.
-  if id jonas >/dev/null 2>&1; then
-    pkill -KILL -u jonas 2>/dev/null || true
-    deluser --remove-home jonas >/dev/null 2>&1 || userdel -r -f jonas >/dev/null 2>&1 || true
+  if [ "$UNAUTHORIZED_ACTION" = "delete-home" ] && ! inlist jonas "$README_LOCK_USERS" && id jonas >/dev/null 2>&1; then
+    ext_safe_userdel jonas "training profile" || true
   fi
   id jonas >/dev/null 2>&1 && score_bad "1/24 jonas still exists" || score_ok "1/24 unauthorized user jonas removed"
 
@@ -3850,7 +3867,6 @@ sec_training_round2_exact() {
   [ "$marketing_ok" = "yes" ] && score_ok "5/24 tessa,gideon,elsie,delaney are in marketing" || score_bad "5/24 marketing membership incomplete"
 
   # 6) root blank/direct password login eliminated.
-  if [ "$SSH_ROOT_LOGIN_POLICY" = "no" ]; then passwd -l root >/dev/null 2>&1 || true; fi
   root_hash=$(getent shadow root 2>/dev/null | cut -d: -f2)
   [[ "$root_hash" == '!'* || "$root_hash" == '*'* ]] && score_ok "6/24 root password locked/nonblank" || score_bad "6/24 root password lock not verified"
 
@@ -4124,7 +4140,6 @@ sec_guide_108_audit() {
   chmod 1777 /tmp /var/tmp 2>/dev/null || true
   chmod 640 /etc/shadow /etc/gshadow 2>/dev/null || true
   chown root:shadow /etc/shadow /etc/gshadow 2>/dev/null || true
-  passwd -l root >/dev/null 2>&1 || true
   sed -i -E 's/[[:space:]]+nullok(_secure)?//g' /etc/pam.d/common-auth /etc/pam.d/common-password 2>/dev/null || true
   if command -v ufw >/dev/null 2>&1; then ufw --force enable >/dev/null 2>&1 || true; fi
   if systemctl list-unit-files apparmor.service >/dev/null 2>&1; then systemctl enable --now apparmor >/dev/null 2>&1 || true; fi
@@ -4180,12 +4195,14 @@ sec_final_sweep() {
 
   while IFS= read -r u; do
     [ -n "$u" ] || continue
+    ext_is_operator "$u" && { finding "Review active sudo account $u manually"; continue; }
     passwd -l "$u" >/dev/null 2>&1 || true
     usermod -s /usr/sbin/nologin "$u" >/dev/null 2>&1 || true
     finding "Disabled non-root UID 0 account during final sweep: $u"
   done < <(awk -F: '$3==0 && $1!="root" {print $1}' /etc/passwd)
   while IFS=: read -r u hash rest; do
     [ -n "$u" ] && [ -z "$hash" ] || continue
+    ext_is_operator "$u" && { finding "Review active sudo account $u manually"; continue; }
     passwd -l "$u" >/dev/null 2>&1 || true
     finding "Locked empty-password account during final sweep: $u"
   done < /etc/shadow
@@ -4219,10 +4236,9 @@ sec_final_sweep() {
   fi
 
   sysctl --system >> "$LOG" 2>&1 || warn "One or more sysctl settings could not be reloaded"
-  mkdir -p /tmp/cp-notes
-  (ss -lntup 2>/dev/null || netstat -lntup 2>/dev/null || true) > /tmp/cp-notes/final-listeners.txt
+  (ss -lntup 2>/dev/null || netstat -lntup 2>/dev/null || true) > "$REPORT_DIR"/final-listeners.txt
   if [ "${FULL_AUDIT:-no}" = "yes" ] && command -v dpkg >/dev/null 2>&1; then
-    dpkg --verify 2>/dev/null | head -n 200 > /tmp/cp-notes/dpkg-integrity-final.txt || true
+    dpkg --verify 2>/dev/null | head -n 200 > "$REPORT_DIR"/dpkg-integrity-final.txt || true
   fi
   log "Completed final account, permission, firewall, sysctl, SSH, listener, and package-integrity sweep"
 }
@@ -4690,34 +4706,14 @@ CPX_EXTRA_PROHIBITED="pyrdp bettercap driftnet yersinia hping3 netdiscover arp-s
 gnome-games kpat kmines ksudoku pingus supertuxkart extremetuxracer frozen-bubble lbreakout2 openarena xonotic warzone2100 hedgewars armagetronad chromium-bsu gnome-chess quadrapassel five-or-more four-in-a-row gnome-klotski gnome-nibbles gnome-robots gnome-tetravex gnome-taquin hitori iagno lightsoff swell-foop tali gnome-2048 atomix pysolfc xboard crawl nethack-console angband moria freedoom prboom-plus scummvm dosbox mednafen mame fceux openttd simutrans lincity-ng megaglest teeworlds alien-arena redeclipse sauerbraten \
 ktorrent rtorrent nicotine gtk-gnutella mldonkey-server tribler rustdesk x2goserver torbrowser-launcher i2p weechat xchat konversation quassel-client \
 netcat-traditional netcat-openbsd ncat socat netcat \
-telnetd inetutils-telnetd telnetd-ssl rsh-server rsh-redone-server rsh-client talkd talk cfingerd fingerd ftpd tftpd tftpd-hpa atftpd xinetd openbsd-inetd inetutils-inetd nis yp-tools telnet"
+telnetd inetutils-telnetd telnetd-ssl rsh-server rsh-redone-server rsh-client talkd talk cfingerd fingerd ftpd tftpd tftpd-hpa atftpd xinetd openbsd-inetd inetutils-inetd nis yp-tools telnet \
+logkeys lkl uberkey zmap masscan gobuster dirb wpscan brutespray patator proxychains proxychains4 torsocks tor privoxy macchanger p0f dsniff sslstrip mitmproxy zaproxy \
+beef-xss smbmap sucrack crunch cewl hashid hash-identifier rainbowcrack bkhive dnscat2 iodine ptunnel httptunnel cryptcat sbd netsniff-ng nmapsi4 ophcrack ophcrack-cli \
+amule amule-daemon vuze transmission-gtk transmission-qt transmission-cli transmission-daemon qbittorrent qbittorrent-nox deluge deluged deluge-gtk deluge-console frostwire nomachine \
+minecraft-launcher steam-installer steam-launcher neverball neverputt supertux xmoto kobodeluxe pokerth nexuiz tremulous assaultcube trigger-rally torcs speed-dreams stuntrally flare-game"
 
 CPX_TOOL_NAMES="nmap zenmap masscan zmap john hydra medusa ncrack hashcat aircrack-ng airodump-ng aireplay-ng airmon-ng ettercap bettercap sqlmap nikto msfconsole msfvenom msfdb responder crackmapexec netexec ophcrack fcrackzip wpscan gobuster dirb dirbuster wfuzz ffuf xmrig minerd cpuminer chisel ngrok pwncat pwncat-cs linpeas.sh linpeas les.sh linux-exploit-suggester.sh pspy pspy64 pspy32 mimipenguin socat ncat netcat nc kerbrute evil-winrm enum4linux python3-impacket impacket-scripts macchanger proxychains proxychains4 burpsuite maltego"
 CPX_TOOL_DIRS_RE='^(metasploit|john|hashcat|sqlmap|nikto|hydra|aircrack|responder|xmrig|crackmapexec|wpscan|gobuster|empire|powersploit|beef|setoolkit|social-engineer-toolkit|ophcrack|bettercap|exploitdb|routersploit)'
-
-IFS= read -r -d '' CPX_WEAK_PL <<'CPXPERL' || true
-use strict;
-my @common = ('', 'password', 'Password', 'Password1', 'password1', 'Password123', 'password123',
-  'P@ssw0rd', 'P@ssword1', 'Passw0rd', 'passw0rd', '123456', '12345678', '123456789', '1234567890',
-  'qwerty', 'qwerty123', 'letmein', 'changeme', 'welcome', 'Welcome1', 'admin', 'admin123', 'root',
-  'toor', 'abc123', 'iloveyou', 'monkey', 'dragon', '111111', '000000', 'secret', 'test', 'test123',
-  'cyberpatriot', 'CyberPatriot', 'ubuntu', 'debian', 'linuxmint', 'mint', 'user', 'guest', 'default',
-  'pass', 'football', 'baseball', 'superman', 'batman', 'trustno1', 'sunshine', 'princess', 'master',
-  'hello', 'freedom', 'whatever', 'shadow');
-my $np = defined $ENV{CPX_NP} ? $ENV{CPX_NP} : '';
-while (my $l = <STDIN>) {
-  chomp $l;
-  my ($u, $h) = split(/:/, $l, 2);
-  next unless defined $h && length($h) > 1;
-  next if length($np) && $np ne 'NONE' && (crypt($np, $h) || '') eq $h;
-  my @c = (@common, $u, ucfirst($u), $u . '1', $u . '123', $u . '!', $u . $u, scalar reverse($u),
-           $u . '2024', $u . '2025', $u . '2026', ucfirst($u) . '1', ucfirst($u) . '123', ucfirst($u) . '!');
-  foreach my $p (@c) {
-    my $r = crypt($p, $h);
-    if (defined $r && $r eq $h) { print "$u\n"; last; }
-  }
-}
-CPXPERL
 
 # ---------------------------------------------------------------------
 # Extension helpers
@@ -4886,25 +4882,6 @@ ext_service_account_needed() {
   esac
 }
 
-# Low-UID accounts created by common packages: never delete them as "unauthorized users"
-# (that breaks the owning service); ext_accounts only takes away their login shell.
-ext_known_service_account() {
-  local u="$1" uid
-  uid=$(getent passwd "$u" 2>/dev/null | cut -d: -f3)
-  [[ "$uid" =~ ^[0-9]+$ ]] || return 1
-  { [ "$uid" -ge 1 ] && [ "$uid" -lt 1000 ]; } || return 1
-  case "$u" in
-    daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody|_apt|messagebus|syslog|uuidd|tcpdump|tss|\
-    landscape|pollinate|sshd|fwupd-refresh|usbmux|dnsmasq|avahi|avahi-autoipd|colord|cups-pk-helper|cups-browsed|geoclue|gdm|Debian-gdm|lightdm|\
-    sddm|hplip|kernoops|pulse|rtkit|saned|speech-dispatcher|whoopsie|nm-openvpn|nm-openconnect|polkitd|statd|_rpc|rpc|ntp|ntpsec|_chrony|chrony|\
-    systemd-*|postgres|mysql|redis|bind|named|postfix|dovecot|dovenull|Debian-exim|Debian-snmp|snmp|tomcat*|jenkins|mongodb|memcache|nslcd|\
-    openldap|clamav|_flatpak|flatpak|sssd|libvirt-qemu|libvirt-dnsmasq|lxd|dhcpcd|gnome-initial-setup|nvidia-persistenced|ftp|vsftpd|proftpd|\
-    nginx|squid|proxy|debian-tor|privoxy|stunnel4|epmd|rabbitmq|elasticsearch|grafana|influxdb|prometheus|zabbix|nagios|munin|gitlab-runner|\
-    docker|containerd|vboxadd|cockpit-ws|cockpit-wsinstance|smmta|smmsp|opendkim|amavis|debian-spamd|unbound|mintupdate|xrdp|_laurel|dnsmasq-dhcp)
-      return 0 ;;
-  esac
-  return 1
-}
 
 ext_group_spec_allows() {
   local u="$1" g="$2" spec grp members m
@@ -4944,12 +4921,11 @@ ext_safe_userdel() {
     pkill -KILL -u "$uid" 2>/dev/null || true
     sleep 1
   fi
-  case "$home" in
-    /home/?*) ;;
-    *) rmhome="no" ;;
-  esac
+  if [[ ! "$home" =~ ^/home/[^/]+$ || -L "$home" || "$(readlink -f -- "$home")" != "$home" ]]; then
+    rmhome="no"
+  fi
   if [ "$rmhome" = "yes" ] && [ "$(awk -F: -v h="$home" '$6 == h' /etc/passwd 2>/dev/null | wc -l)" -gt 1 ]; then rmhome="no"; fi
-  if [ "$rmhome" = "yes" ] && [ -d "$home" ] && find "$home" -maxdepth 3 \( -iname '*readme*' -o -iname 'forensic*' -o -ipath '*cyberpatriot*' \) -print -quit 2>/dev/null | grep -q .; then
+  if [ "$rmhome" = "yes" ] && [ -d "$home" ] && find "$home" -xdev \( -iname '*readme*' -o -iname 'forensic*' -o -ipath '*cyberpatriot*' \) -print -quit 2>/dev/null | grep -q .; then
     rmhome="no"
     ext_todo "accounts" "Kept home $home of deleted account $u because it contains README/Forensics-like files"
   fi
@@ -5093,16 +5069,30 @@ ext_restart_or_restore() {
 ext_new_password() {
   local p=""
   p=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 14)
-  [ "${#p}" -ge 14 ] || p="Cp$(date +%s%N 2>/dev/null | sha256sum 2>/dev/null | cut -c1-12)"
+  [ "${#p}" -eq 14 ] || return 1
   printf '%s!9Aa' "$p"
 }
 
 ext_set_password() {
   local u="$1" why="${2:-insecure password}" pw="" gen="no" hash=""
+  if [ "$CLI_KEEP_PASSWORDS" = "yes" ] || ext_is_operator "$u" || inlist "$u" "$README_LOCK_USERS"; then
+    warn "Keeping existing password for $u"
+    return 0
+  fi
+  case "$CPX_PW_RESET_DONE" in *" $u "*) return 0 ;; esac
   if [ -n "${NEW_PASSWORD:-}" ] && [ "${NEW_PASSWORD}" != "NONE" ]; then
     pw="$NEW_PASSWORD"
   else
-    pw=$(ext_new_password)
+    pw=$(ext_new_password) || { ext_fail "accounts" "No random password available for $u"; return 1; }
+    # Save first so a full disk cannot leave a user with an unknown password.
+    if ! ( umask 077
+      [ ! -L "$CPX_PWFILE" ] && { [ ! -e "$CPX_PWFILE" ] || { [ -f "$CPX_PWFILE" ] && [ -O "$CPX_PWFILE" ]; }; } &&
+        touch "$CPX_PWFILE" && chmod 600 "$CPX_PWFILE" &&
+        printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$u" "$pw" >> "$CPX_PWFILE"
+    ); then
+      ext_fail "accounts" "Could not save password for $u. Account unchanged."
+      return 1
+    fi
     gen="yes"
   fi
   command -v openssl >/dev/null 2>&1 && hash=$(printf '%s' "$pw" | openssl passwd -6 -stdin 2>/dev/null)
@@ -5111,16 +5101,13 @@ ext_set_password() {
   elif printf '%s:%s\n' "$u" "$pw" | chpasswd >/dev/null 2>&1; then
     :
   else
+    [ "$gen" = "yes" ] && printf '%s\t%s\tNOT APPLIED\n' "$(date '+%F %T')" "$u" >> "$CPX_PWFILE"
     ext_fail "accounts" "Could not set a new password for $u"
     return 1
   fi
   ext_change "accounts" "$u" "password reset" "$why"
   case "$CPX_PW_RESET_DONE" in *" $u "*) ;; *) CPX_PW_RESET_DONE="$CPX_PW_RESET_DONE$u " ;; esac
-  if [ "$gen" = "yes" ]; then
-    ( umask 077; printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$u" "$pw" >> "$CPX_PWFILE" ) 2>/dev/null || true
-    chmod 600 "$CPX_PWFILE" 2>/dev/null || true
-    echo -e "${Y}[EXT] New password for ${u}: ${pw}${N}   (saved in $CPX_PWFILE)"
-  fi
+  [ "$gen" = "yes" ] && echo "[EXT] Password for $u saved in $CPX_PWFILE"
   return 0
 }
 
@@ -5331,7 +5318,7 @@ ext_name_in() {
 # ---------------------------------------------------------------------
 ext_accounts() {
   echo -e "\n${CPX_CYAN}--- EXT: accounts, password hashes, privileged groups ---${N}"
-  local u hash uid gid home shell g m members gname nologin h weak_list opr="${SUDO_USER:-}"
+  local u hash uid gid home shell g m members gname nologin h opr="${SUDO_USER:-}"
   local priv_groups="root wheel kmem shadow disk docker lxd staff adm lpadmin libvirt kvm sudo admin"
   local re_num='^[0-9]+$'
 
@@ -5353,59 +5340,21 @@ ext_accounts() {
     case "$hash" in
       ""|"!"|"!!"|"*"|"!*")
         if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && ext_is_authorized "$u" && ! inlist "$u" "${README_LOCK_USERS:-}"; then
-          if ext_is_operator "$u"; then
-            if [ -n "${NEW_PASSWORD:-}" ] && [ "$NEW_PASSWORD" != "NONE" ]; then
-              ext_set_password "$u" "operator account had no usable password" && \
-                echo -e "${R}[EXT] Your own account ($u) now uses the temporary password you entered in Step 0.${N}"
-            else
-              ext_todo "accounts" "Your account '$u' has no usable password - set one now with: passwd $u"
-            fi
-          else
-            ext_set_password "$u" "authorized user had an empty/disabled password"
-          fi
+          ext_todo "accounts" "Check whether '$u' should be enabled. It has no usable password."
         elif [ -z "$hash" ] && [ "$u" != "root" ]; then
           passwd -l "$u" >/dev/null 2>&1 && ext_change "accounts" "$u" "locked" "empty password hash"
         fi
         ;;
       '$1$'*)
-        if ext_is_authorized "$u" && ! ext_is_operator "$u"; then ext_set_password "$u" "weak MD5 password hash"
-        else ext_todo "accounts" "Account '$u' still uses a weak MD5 hash - change its password"; fi
+        ext_todo "accounts" "Account '$u' still uses a weak MD5 hash - change its password"
         ;;
       *)
         if [ "${#hash}" -eq 13 ] && [[ "$hash" != '$'* ]] && [[ "$hash" != '!'* ]]; then
-          if ext_is_authorized "$u" && ! ext_is_operator "$u"; then ext_set_password "$u" "legacy DES password hash"
-          else ext_todo "accounts" "Account '$u' uses a legacy DES hash - change its password"; fi
+          ext_todo "accounts" "Account '$u' uses a legacy DES hash - change its password"
         fi
         ;;
     esac
   done 3< /etc/shadow
-
-  # Common/guessable passwords (checked locally with crypt(); nothing leaves the VM).
-  # Accounts that already received a new password in this run are skipped (keeps this step fast).
-  if command -v perl >/dev/null 2>&1; then
-    weak_list=$(CPX_SKIP="$CPX_PW_RESET_DONE" awk -F: '
-      BEGIN { n = split(ENVIRON["CPX_SKIP"], s, " "); for (i = 1; i <= n; i++) skip[s[i]] = 1 }
-      NR == FNR { if ($3 >= 1000 && $3 < 65534 && !($1 in skip)) h[$1] = 1; next }
-      ($1 in h) && $2 ~ /^[$]/ { print $1 ":" $2 }' /etc/passwd /etc/shadow 2>/dev/null)
-    if [ -n "$weak_list" ]; then
-      echo "    Checking the remaining human accounts for common passwords..."
-      weak_list=$(printf '%s\n' "$weak_list" | CPX_NP="${NEW_PASSWORD:-}" timeout 150 perl -e "$CPX_WEAK_PL" 2>/dev/null)
-    fi
-    for u in $weak_list; do
-      if ext_is_operator "$u"; then
-        if [ -n "${NEW_PASSWORD:-}" ] && [ "$NEW_PASSWORD" != "NONE" ]; then
-          ext_set_password "$u" "operator account used a common password" && \
-            echo -e "${R}[EXT] Your own account ($u) now uses the temporary password you entered in Step 0.${N}"
-        else
-          ext_todo "accounts" "Your account '$u' uses a common/guessable password - change it with: passwd $u"
-        fi
-      elif ext_is_authorized "$u"; then
-        ext_set_password "$u" "common/guessable password"
-      else
-        passwd -l "$u" >/dev/null 2>&1 && ext_change "accounts" "$u" "locked" "unauthorized account with a guessable password"
-      fi
-    done
-  fi
 
   # Privileged / root-equivalent group membership.
   for g in $priv_groups; do
@@ -5538,9 +5487,31 @@ ext_sudo_entity_ok() {
   return 1
 }
 
+# ext_sudo_path_bad "lower-cased Defaults line": 0 when its secure_path has a relative,
+# temporary or user-writable directory (a PATH-hijack backdoor for every sudo command).
+ext_sudo_path_bad() {
+  local v="${1#*secure_path}" d
+  local -a parts=()
+  v="${v#"${v%%[![:space:]]*}"}"
+  case "$v" in "="*) v="${v#=}" ;; *) return 1 ;; esac
+  v="${v#"${v%%[![:space:]]*}"}"
+  if [[ "$v" == \"* ]]; then v="${v#\"}"; v="${v%%\"*}"; else v="${v%%[[:space:],]*}"; fi
+  IFS=':' read -ra parts <<< "$v"
+  [ "${#parts[@]}" -gt 0 ] || return 1
+  for d in "${parts[@]}"; do
+    case "$d" in
+      ""|.|..|./*|../*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/home|/home/*|/root/*|/run/user/*|/var/www|/var/www/*|/srv/*) return 0 ;;
+      /*) ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 ext_sudoers() {
   command -v visudo >/dev/null 2>&1 || return 0
   local f line lc tmp changed pre ents ent rest runas ru rc bad unknown rp=')' lp='('
+  local re_baddef='(^|[[:space:],])(visiblepw|setenv|pwfeedback|[!]use_pty|[!]syslog|[!]logfile)([[:space:],=]|$)'
   local -a changed_files=() elist=()
   for f in /etc/sudoers /etc/sudoers.d/*; do
     [ -f "$f" ] || continue
@@ -5561,6 +5532,10 @@ ext_sudoers() {
                 printf '# CPX-disabled: %s\n' "$line" >> "$tmp"; changed=$((changed + 1))
                 ext_change "sudoers" "$f" "disabled insecure Defaults" "$lc"; continue ;;
             esac
+            if [[ "${lc,,}" =~ $re_baddef ]] || { [[ "${lc,,}" == *secure_path* ]] && ext_sudo_path_bad "${lc,,}"; }; then
+              printf '# CPX-disabled: %s\n' "$line" >> "$tmp"; changed=$((changed + 1))
+              ext_change "sudoers" "$f" "disabled insecure Defaults" "$lc (password echo / caller environment / unsafe PATH / no logging)"; continue
+            fi
             printf '%s\n' "$line" >> "$tmp"; continue ;;
         esac
       fi
@@ -8575,10 +8550,11 @@ sec_ext_aggressive() {
   fi
   ext_init
   log "[EXT] auto-approve high-confidence destructive fixes: $AGGRESSIVE_AUTO | backups: $CPX_BACKUP_DIR | logs: $CPX_DIR"
-  for step in ext_accounts ext_suid_caps ext_pam ext_lockout_fallback ext_logindefs_extra ext_pwquality_extra ext_persistence \
-              ext_processes ext_hosts ext_ssh ext_ssh_sync ext_services_config ext_sysctl ext_coredumps ext_audit ext_display \
-              ext_lightdm_extra ext_gnome_locks ext_firefox_prefs ext_services_hygiene ext_ufw ext_packages ext_perms ext_grub \
-              ext_integrity; do
+  for step in ext_accounts ext_sudo_extra ext_suid_caps ext_pam ext_lockout_fallback ext_logindefs_extra ext_pwquality_extra \
+              ext_pwhistory_conf ext_persistence ext_polkit ext_processes ext_hosts ext_ssh ext_ssh_sync ext_services_config \
+              ext_ftp_extra ext_webroot ext_wordpress ext_sysctl ext_coredumps ext_audit ext_display ext_lightdm_extra \
+              ext_gnome_locks ext_remote_desktop ext_firefox_prefs ext_office_macros ext_services_hygiene ext_ufw ext_packages \
+              ext_perms ext_grub ext_integrity; do
     declare -F "$step" >/dev/null 2>&1 || continue
     "$step" || ext_fail "$step" "step reported an error"
   done
@@ -8685,6 +8661,7 @@ sec_ext_health() {
   fi
   ext_health_extra
   declare -F ext_health_extra2 >/dev/null 2>&1 && ext_health_extra2
+  declare -F ext_health_extra3 >/dev/null 2>&1 && ext_health_extra3
   echo "  Verification: $CPX_HC_PASS passed, $CPX_HC_FAIL failed  (report: $CPX_HEALTH_REPORT)"
   log "[EXT] verification: $CPX_HC_PASS passed, $CPX_HC_FAIL failed"
   return 0
@@ -9016,6 +8993,15 @@ ext_logindefs_extra() {
       SHA512|YESCRYPT) ;;
       *) ext_conf_set "$f" ENCRYPT_METHOD SHA512 " " && ext_change "accounts" "$f" "ENCRYPT_METHOD SHA512" "was ${v:-unset}" ;;
     esac
+    for v in SYSLOG_SU_ENAB SYSLOG_SG_ENAB; do
+      [ "$(awk -v k="$v" '$1 == k { print tolower($2) }' "$f" 2>/dev/null | tail -n 1)" = "yes" ] && continue
+      ext_conf_set "$f" "$v" yes " " && ext_change "accounts" "$f" "$v yes" "every su/sg use is logged"
+    done
+    v=$(awk '$1 == "HOME_MODE" { print $2 }' "$f" 2>/dev/null | tail -n 1)
+    case "$v" in
+      0700|700|0750|750) ;;
+      *) ext_conf_set "$f" HOME_MODE 0750 " " && ext_change "accounts" "$f" "HOME_MODE 0750" "new home directories are private (was ${v:-unset})" ;;
+    esac
   fi
   f=/etc/adduser.conf
   if [ -f "$f" ]; then
@@ -9261,15 +9247,34 @@ ext_queue_background_upgrade() {
   log "[EXT] the full package upgrade will run in the background when the script finishes"
 }
 
+# Room for new packages (a new kernel needs about 300 MB in /boot and more on /).
+ext_space_ok() {
+  local root boot
+  root=$(df -Pk / 2>/dev/null | awk 'NR == 2 {print $4}')
+  boot=$(df -Pk /boot 2>/dev/null | awk 'NR == 2 {print $4}')
+  [[ "$root" =~ ^[0-9]+$ ]] && [ "$root" -gt 2097152 ] || return 1
+  [[ "$boot" =~ ^[0-9]+$ ]] && [ "$boot" -gt 307200 ] || return 1
+  return 0
+}
+
 ext_start_background_upgrade() {
   local cmd opts="-o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
   [ "$CPX_BG_UPGRADE" = "yes" ] || return 0
   [ "${SELF_TEST:-no}" = "yes" ] && return 0
   command -v apt-get >/dev/null 2>&1 || return 0
   cmd="export DEBIAN_FRONTEND=noninteractive; apt-get $opts upgrade -y"
-  [ "$CPX_BG_UPGRADE_FULL" = "yes" ] && cmd="$cmd; apt-get $opts dist-upgrade -y"
-  cmd="$cmd; echo; echo CP_UPGRADE_DONE \$(date '+%F %T')"
-  echo "=== background package upgrade started $(date '+%F %T' 2>/dev/null) ===" > "$CPX_BG_LOG" 2>/dev/null
+  # --with-new-pkgs lets held-back security updates (new kernels, new library dependencies) install,
+  # but only when the disk has room for them.
+  if [ "$CPX_BG_UPGRADE_FULL" != "yes" ] && ext_space_ok; then
+    cmd="$cmd --with-new-pkgs"
+  fi
+  [ "$CPX_BG_UPGRADE_FULL" = "yes" ] && cmd="$cmd && apt-get $opts dist-upgrade -y"
+  cmd="if $cmd; then echo CP_UPGRADE_DONE; else echo CP_UPGRADE_FAILED; exit 1; fi"
+  echo "=== background package upgrade started $(date '+%F %T' 2>/dev/null) ===" > "$CPX_BG_LOG" || {
+    ext_fail "apt" "Cannot write $CPX_BG_LOG. Background upgrade skipped."
+    CPX_BG_UPGRADE=no
+    return 1
+  }
   if command -v systemd-run >/dev/null 2>&1 && \
      systemd-run --unit="cp-apt-upgrade-$$" --description="CyberPatriot background package upgrade" \
        /bin/bash -c "($cmd) >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1; then
@@ -9279,7 +9284,7 @@ ext_start_background_upgrade() {
   fi
   ext_change "apt" "full package upgrade" "started in the background" "log: $CPX_BG_LOG"
   echo -e "\n${Y}[EXT] The remaining package upgrades are installing in the BACKGROUND.${N}"
-  echo -e "${Y}      Keep working, but do not reboot or shut down until this shows CP_UPGRADE_DONE:${N}"
+  echo -e "${Y}      Wait for CP_UPGRADE_DONE before rebooting. If CP_UPGRADE_FAILED appears, review the log.${N}"
   echo -e "${Y}      tail -f $CPX_BG_LOG${N}"
   return 0
 }
@@ -9306,6 +9311,609 @@ ext_health_extra2() {
     else
       ext_hc "pam_unix hashes passwords with sha512/yescrypt" FAIL "/etc/pam.d/common-password"
     fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 25: web roots - web shells, phpinfo pages, leaked backups, PHP handler tricks,
+#         code injected through auto_prepend_file, world-writable web content
+# ---------------------------------------------------------------------
+CPX_WEBROOTS="/var/www /srv/www /srv/http /usr/share/nginx/html /opt/lampp/htdocs"
+CPX_RE_WEBSHELL='(^|[^a-z0-9_>:$])(system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec|assert|eval|create_function|call_user_func|call_user_func_array)[[:space:]]*[(][[:space:]]*@?[[:space:]]*((stripslashes|base64_decode|urldecode|rawurldecode|trim|str_rot13|hex2bin)[[:space:]]*[(][[:space:]]*)?[$]_(get|post|request|cookie|server|files)|`[[:space:]]*[$]_(get|post|request|cookie)|(^|[^a-z0-9_>:$])(eval|assert)[[:space:]]*[(][[:space:]]*@?[[:space:]]*(base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|strrev|hex2bin|rawurldecode|convert_uudecode)[[:space:]]*[(]|filesman|c99shell|r57shell|b374k|weevely|pentestmonkey|php-reverse-shell|indoxploit|fsockopen[[:space:]]*[(].*(/bin/(ba)?sh|cmd[.]exe)|getruntime[(][)][.]exec[(][[:space:]]*request[.]getparameter'
+CPX_RE_HTA_MAP='^(addtype|addhandler)[[:space:]]+[^[:space:]]*(php|x-httpd|cgi-script)[^[:space:]]*([[:space:]]+[^[:space:]]+)*[[:space:]]+[.]?(jpe?g|png|gif|bmp|ico|txt|pdf|svg|zip|docx?)([[:space:]]|$)'
+CPX_RE_HTA_FORCE='^(forcetype|sethandler)[[:space:]]+[^[:space:]]*(x-httpd-php|php[0-9.]*-script|cgi-script)'
+CPX_RE_HTA_PREPEND='^php_(admin_)?value[[:space:]]+auto_(prepend|append)_file[[:space:]]+[^[:space:]]'
+CPX_RE_HTA_NONE='[[:space:]]"?none"?[[:space:]]*$'
+CPX_WEB_HITS=0
+
+ext_webroots() {
+  local r
+  for r in $CPX_WEBROOTS; do [ -d "$r" ] && printf '%s\n' "$r"; done
+}
+
+# ext_append_line FILE LINE: append LINE, adding the missing newline at the end of FILE first.
+ext_append_line() {
+  local f="$1"
+  [ -f "$f" ] || return 1
+  [ -s "$f" ] && [ -n "$(tail -c 1 -- "$f" 2>/dev/null)" ] && printf '\n' >> "$f"
+  printf '%s\n' "$2" >> "$f"
+}
+
+# ext_web_remove FILE WHY: quarantine a web file unless a package owns it.
+ext_web_remove() {
+  local f="$1" why="$2"
+  [ -f "$f" ] || return 1
+  CPX_WEB_HITS=$((CPX_WEB_HITS + 1))
+  if ext_pkg_owned "$f"; then
+    ext_todo "web" "File from a package matches: $why - verify $f"
+    return 1
+  fi
+  if ext_may_destroy; then
+    ext_quarantine "$f" "$why"
+    return $?
+  fi
+  ext_todo "web" "$why: $f"
+  return 1
+}
+
+# .htaccess lines that make images/text run as PHP or inject code into every page.
+ext_hta_line_bad() {
+  local lc="${1,,}" f="${2,,}"
+  lc="${lc#"${lc%%[![:space:]]*}"}"
+  case "$lc" in ""|"#"*) return 1 ;; esac
+  [[ "$lc" =~ $CPX_RE_HTA_MAP ]] && return 0
+  if [[ "$lc" =~ $CPX_RE_HTA_PREPEND ]]; then
+    [[ "$lc" =~ $CPX_RE_HTA_NONE ]] && return 1
+    return 0
+  fi
+  if [[ "$lc" =~ $CPX_RE_HTA_FORCE ]]; then
+    case "$f" in */upload*|*/images/*|*/img/*|*/files/*|*/media/*|*/tmp/*|*/cache/*|*/attachments/*) return 0 ;; esac
+  fi
+  return 1
+}
+
+# Exit 0 when an ini file sets auto_prepend_file/auto_append_file to a real file.
+ext_ini_prepends() {
+  awk -F= 'tolower($1) ~ /^[ \t]*auto_(prepend|append)_file[ \t]*$/ { v = $2; sub(/;.*/, "", v); gsub(/[ \t"]/, "", v); if (v != "" && tolower(v) != "none") f = 1 } END { exit !f }' "$1" 2>/dev/null
+}
+
+ext_webroot() {
+  local f ww=0 web="" grp ini ch
+  local -a roots=() svc=()
+  mapfile -t roots < <(ext_webroots)
+  [ "${#roots[@]}" -gt 0 ] || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: web roots (web shells, phpinfo pages, leaked backups, world-writable files) ---${N}"
+  CPX_WEB_HITS=0
+  while IFS= read -r -d '' f <&3; do
+    ext_web_remove "$f" "web shell (runs commands sent from a browser)"
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' -o -iname '*.phar' -o -iname '*.inc' -o -iname '*.jsp' -o -iname '*.jspx' \) -size -2048k -print0 2>/dev/null | xargs -0 -r grep -lZEi -- "$CPX_RE_WEBSHELL" 2>/dev/null)
+  while IFS= read -r -d '' f <&3; do
+    ext_web_remove "$f" "phpinfo() page (shows the server configuration to anyone)"
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' \) -size -4k -print0 2>/dev/null | xargs -0 -r grep -lZEi -- 'phpinfo[[:space:]]*[(]' 2>/dev/null)
+  while IFS= read -r -d '' f <&3; do
+    ext_web_remove "$f" "database dump / source backup inside the web root (anyone could download it)"
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f \( -iname '*.sql' -o -iname '*.sql.gz' -o -iname '*.sql.bz2' -o -iname '*.sql.xz' -o -iname '*.sql.zip' -o -iname '*.php.bak' -o -iname '*.php~' -o -iname '*.php.old' -o -iname '*.php.orig' -o -iname '*.php.save' -o -iname '*.php.swp' -o -iname 'wp-config.php.*' -o -iname '.env.bak' \) -print0 2>/dev/null)
+  while IFS= read -r -d '' f <&3; do
+    ext_comment_lines "$f" "web" ext_hta_line_bad && CPX_WEB_HITS=$((CPX_WEB_HITS + 1))
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f -name '.htaccess' -print0 2>/dev/null)
+  while IFS= read -r -d '' f <&3; do
+    ext_ini_prepends "$f" && ext_web_remove "$f" ".user.ini that injects a file into every PHP page (auto_prepend_file)"
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f -name '.user.ini' -print0 2>/dev/null)
+  f=$(find -H "${roots[@]}" -xdev -maxdepth 12 -type f -path '*/uploads/*' \( -iname '*.php' -o -iname '*.phtml' -o -iname '*.phar' \) ! -name 'index.php' 2>/dev/null | head -n 5 | tr '\n' ' ')
+  [ -n "$f" ] && ext_todo "web" "PHP files inside an uploads folder (uploads should never run code) - check: $f"
+  for ini in /etc/php/*/apache2/php.ini /etc/php/*/fpm/php.ini /etc/php/*/cgi/php.ini /etc/php/*/cli/php.ini; do
+    [ -f "$ini" ] && ext_ini_prepends "$ini" || continue
+    ch=0
+    ext_kv "$ini" auto_prepend_file "" " = " php && ch=1
+    ext_kv "$ini" auto_append_file "" " = " php && ch=1
+    [ "$ch" -eq 1 ] || continue
+    case "$ini" in
+      */apache2/*) svc+=(apache2) ;;
+      */fpm/*) svc+=("php$(printf '%s' "$ini" | cut -d/ -f4)-fpm") ;;
+    esac
+  done
+  for f in $(printf '%s\n' "${svc[@]}" | sort -u); do
+    systemctl try-restart "$f" >/dev/null 2>&1 || ext_fail "php" "$f did not restart after auto_prepend_file was cleared"
+  done
+  getent group www-data >/dev/null 2>&1 && web=www-data
+  while IFS= read -r -d '' f <&3; do
+    ext_protected_path "$f" && continue
+    if [ -d "$f" ] && [ -n "$web" ]; then
+      grp=$(stat -c %G -- "$f" 2>/dev/null)
+      if [ "$grp" = "root" ] && [ "$(stat -c %U -- "$f" 2>/dev/null)" != "$web" ]; then
+        chgrp "$web" -- "$f" 2>/dev/null && chmod g+rwx -- "$f" 2>/dev/null
+      fi
+    fi
+    chmod o-w -- "$f" 2>/dev/null && ww=$((ww + 1))
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 12 \( -type f -o -type d \) -perm -0002 ! -type l -print0 2>/dev/null)
+  [ "$ww" -gt 0 ] && ext_change "web" "$ww path(s) under ${roots[*]}" "world-write permission removed" "root-group folders the site writes to were given to ${web:-the web} group"
+  log "[EXT:web] web roots scanned: ${roots[*]} ($CPX_WEB_HITS finding(s))"
+  return 0
+}
+
+# WordPress: no theme/plugin editor in the dashboard, no debug output, wp-config.php not world-readable.
+ext_wordpress() {
+  local f tmp web="" own grp what
+  local -a roots=()
+  mapfile -t roots < <(ext_webroots)
+  [ "${#roots[@]}" -gt 0 ] || return 0
+  getent group www-data >/dev/null 2>&1 && web=www-data
+  while IFS= read -r -d '' f <&3; do
+    ext_protected_path "$f" && continue
+    echo -e "\n${CPX_CYAN}--- EXT: WordPress configuration ($f) ---${N}"
+    tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || continue
+    what=""
+    if grep -Eiq "define[[:space:]]*[(][[:space:]]*['\"]DISALLOW_FILE_EDIT['\"]" "$f"; then
+      sed -E "s/^([[:space:]]*define[[:space:]]*[(][[:space:]]*['\"]DISALLOW_FILE_EDIT['\"][[:space:]]*,[[:space:]]*)false/\1true/I" "$f" > "$tmp"
+      cmp -s "$tmp" "$f" || what="DISALLOW_FILE_EDIT true"
+    else
+      if awk -v ins="define( 'DISALLOW_FILE_EDIT', true );" '
+          !done && (/That.s all, stop editing/ || /require_once.*wp-settings[.]php/) { print ins; done = 1 }
+          { print }
+          END { exit !done }' "$f" > "$tmp"; then
+        what="DISALLOW_FILE_EDIT added"
+      else
+        cat "$f" > "$tmp"
+        ext_todo "wordpress" "Could not place DISALLOW_FILE_EDIT in $f - add: define( 'DISALLOW_FILE_EDIT', true );"
+      fi
+    fi
+    if grep -Eiq "^[[:space:]]*define[[:space:]]*[(][[:space:]]*['\"]WP_DEBUG(_DISPLAY)?['\"][[:space:]]*,[[:space:]]*true" "$tmp"; then
+      sed -i -E "s/^([[:space:]]*define[[:space:]]*[(][[:space:]]*['\"]WP_DEBUG(_DISPLAY)?['\"][[:space:]]*,[[:space:]]*)true/\1false/I" "$tmp"
+      what="${what:+$what, }WP_DEBUG off"
+    fi
+    if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+      if command -v php >/dev/null 2>&1 && ! php -l "$tmp" >/dev/null 2>&1; then
+        ext_fail "wordpress" "php -l rejected the edited $f; left unchanged"
+      else
+        ext_backup "$f"
+        cat "$tmp" > "$f" && ext_change "wordpress" "$f" "hardened" "$what"
+      fi
+    fi
+    rm -f "$tmp"
+    own=$(stat -c %U -- "$f" 2>/dev/null)
+    grp=$(stat -c %G -- "$f" 2>/dev/null)
+    if [ -n "$web" ] && { [ "$own" = "$web" ] || [ "$grp" = "$web" ]; }; then
+      ext_tighten 640 "$f"
+    else
+      ext_tighten 644 "$f"
+      [ -n "$(find "$f" -perm -0004 2>/dev/null)" ] && ext_todo "wordpress" "$f is world-readable (database password) - chgrp www-data and chmod 640 it"
+    fi
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 6 -type f -name 'wp-config.php' -print0 2>/dev/null)
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 26: sudo reads its drop-in folder, has a safe secure_path, tight file modes
+# ---------------------------------------------------------------------
+ext_sudo_extra() {
+  local f dropin=/etc/sudoers.d/98-cpx-secure-path re_inc='^[[:space:]]*[#@]includedir[[:space:]]+/etc/sudoers[.]d/?[[:space:]]*$'
+  local sp='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin'
+  local -a act=()
+  command -v visudo >/dev/null 2>&1 && [ -f /etc/sudoers ] || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: sudo drop-ins, secure_path and file modes ---${N}"
+  if [ -d /etc/sudoers.d ] && ! grep -Eq "$re_inc" /etc/sudoers; then
+    ext_backup /etc/sudoers
+    ext_append_line /etc/sudoers '#includedir /etc/sudoers.d'
+    if visudo -c >/dev/null 2>&1; then
+      ext_change "sudoers" "/etc/sudoers" "#includedir /etc/sudoers.d restored" "the hardening files in /etc/sudoers.d were being ignored"
+    else
+      ext_restore /etc/sudoers
+      ext_fail "sudoers" "visudo rejected the restored #includedir line; /etc/sudoers restored"
+    fi
+  fi
+  act=(/etc/sudoers)
+  for f in /etc/sudoers.d/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in *.*|*~) continue ;; esac
+    act+=("$f")
+  done
+  if ! grep -hsE '^[[:space:]]*Defaults[[:space:]]+([^#]*[[:space:],])?secure_path[[:space:]]*=' "${act[@]}" | grep -q . && grep -Eq "$re_inc" /etc/sudoers; then
+    if printf 'Defaults secure_path="%s"\n' "$sp" > "$dropin" 2>/dev/null; then
+      chown root:root "$dropin" 2>/dev/null
+      chmod 440 "$dropin" 2>/dev/null
+      if visudo -c >/dev/null 2>&1; then
+        ext_change "sudoers" "$dropin" "secure_path set" "sudo runs programs from a fixed, root-owned PATH"
+      else
+        rm -f "$dropin"
+        ext_fail "sudoers" "visudo rejected $dropin; removed"
+      fi
+    fi
+  fi
+  ext_tighten 440 /etc/sudoers root:root
+  [ -d /etc/sudoers.d ] && ext_tighten 755 /etc/sudoers.d root:root
+  for f in /etc/sudoers.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 440 "$f" root:root
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 27: polkit rules that hand out admin rights without a password
+# ---------------------------------------------------------------------
+# 0 = backdoor, 1 = harmless, 2 = needs a human look
+ext_polkit_js_verdict() {
+  local f="$1" g u cond=0 bad=0
+  if grep -q 'polkit[.]Result[.]YES' "$f"; then
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      cond=1
+      case "$g" in sudo|admin|wheel|root) ;; *) bad=1 ;; esac
+    done < <(grep -oE "isInGroup[[:space:]]*[(][[:space:]]*[\"'][^\"']+" "$f" 2>/dev/null | sed -E "s/.*[\"']//")
+    while IFS= read -r u; do
+      [ -n "$u" ] || continue
+      cond=1
+      ext_is_admin "$u" || bad=1
+    done < <(grep -oE "subject[.]user[[:space:]]*===?[[:space:]]*[\"'][^\"']+" "$f" 2>/dev/null | sed -E "s/.*[\"']//")
+    [ "$cond" -eq 0 ] && return 0
+    [ "$bad" -eq 1 ] && return 0
+  fi
+  if grep -q 'addAdminRule' "$f"; then
+    while IFS= read -r g; do
+      case "$g" in
+        unix-group:sudo|unix-group:admin|unix-group:wheel|unix-group:root|unix-user:root|unix-user:0) ;;
+        unix-user:*) ext_is_admin "${g#unix-user:}" || return 0 ;;
+        *) return 0 ;;
+      esac
+    done < <(grep -oE 'unix-(user|group|netgroup):[A-Za-z0-9_.*-]+' "$f" 2>/dev/null)
+  fi
+  grep -q 'polkit[.]Result[.]YES' "$f" && return 2
+  return 1
+}
+
+ext_polkit() {
+  local f tok ids bad n=0
+  [ -d /etc/polkit-1 ] || [ -d /usr/share/polkit-1 ] || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: polkit (password-free admin rules) ---${N}"
+  while IFS= read -r -d '' f <&3; do
+    ext_pkg_owned "$f" && continue
+    grep -Eiq '^[[:space:]]*Result(Any|Inactive|Active)[[:space:]]*=[[:space:]]*yes[[:space:]]*$' "$f" || continue
+    n=$((n + 1))
+    if grep -Eiq '^[[:space:]]*Identity[[:space:]]*=.*unix-(user|group|netgroup):[*]' "$f" || \
+       grep -Eiq '^[[:space:]]*Action[[:space:]]*=.*([*]|policykit[.]exec|systemd1[.]manage|accounts[.]user-administration|packagekit[.]package-install)' "$f"; then
+      if ext_may_destroy; then ext_quarantine "$f" "polkit rule granting admin actions without a password"
+      else ext_todo "polkit" "$f grants admin actions without a password"; fi
+    else
+      ext_todo "polkit" "$f lets some users skip the password for some actions - confirm the README allows it"
+    fi
+  done 3< <(find /etc/polkit-1/localauthority /var/lib/polkit-1/localauthority -xdev -type f -name '*.pkla' -print0 2>/dev/null)
+  for f in /etc/polkit-1/localauthority.conf.d/*.conf; do
+    [ -f "$f" ] || continue
+    ext_pkg_owned "$f" && continue
+    ids=$(grep -Ei '^[[:space:]]*AdminIdentities[[:space:]]*=' "$f" | tail -n 1 | cut -d= -f2-)
+    [ -n "$ids" ] || continue
+    bad=0
+    for tok in ${ids//;/ }; do
+      case "$tok" in
+        unix-group:sudo|unix-group:admin|unix-group:wheel|unix-group:root|unix-user:root|unix-user:0) ;;
+        unix-user:*) ext_is_admin "${tok#unix-user:}" || bad=1 ;;
+        *) bad=1 ;;
+      esac
+    done
+    [ "$bad" -eq 1 ] || continue
+    n=$((n + 1))
+    if ext_may_destroy; then ext_quarantine "$f" "polkit AdminIdentities includes non-admin users/groups ($ids)"
+    else ext_todo "polkit" "$f makes non-admins polkit administrators: $ids"; fi
+  done
+  while IFS= read -r -d '' f <&3; do
+    ext_pkg_owned "$f" && continue
+    ext_polkit_js_verdict "$f"
+    case $? in
+      0)
+        n=$((n + 1))
+        if ext_may_destroy; then ext_quarantine "$f" "polkit rule returning YES (no password) or adding non-admin administrators"
+        else ext_todo "polkit" "$f gives admin rights without a password"; fi ;;
+      2) n=$((n + 1)); ext_todo "polkit" "$f lets admins skip the polkit password prompt - review it" ;;
+    esac
+  done 3< <(find /etc/polkit-1/rules.d /usr/share/polkit-1/rules.d /usr/local/share/polkit-1/rules.d -xdev -type f -name '*.rules' -print0 2>/dev/null)
+  log "[EXT:polkit] custom polkit rules reviewed ($n finding(s))"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 28: ProFTPD and Pure-FTPd (vsftpd is handled by the core and ext_vsftpd)
+# ---------------------------------------------------------------------
+# ext_proftpd_fix FILE WANT NOANON INSERT
+#   WANT   = "Key=Value|Key=Value" top-level directives to enforce (case-insensitive match)
+#   NOANON = yes -> comment out every <Anonymous> block
+#   INSERT = yes -> add missing directives after the first top-level directive
+ext_proftpd_fix() {
+  local f="$1" want="$2" noanon="$3" ins="$4" tmp
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  awk -v want="$want" -v noanon="$noanon" -v ins="$ins" '
+    BEGIN {
+      n = split(want, kv, "|")
+      for (i = 1; i <= n; i++) {
+        p = index(kv[i], "="); k = tolower(substr(kv[i], 1, p - 1))
+        key[k] = substr(kv[i], 1, p - 1); val[k] = substr(kv[i], p + 1); order[i] = k
+      }
+    }
+    function emit_missing(   i, k) {
+      for (i = 1; i <= n; i++) { k = order[i]; if (!(k in done)) { print key[k] " " val[k]; done[k] = 1 } }
+      inserted = 1
+    }
+    {
+      line = $0; t = line; sub(/^[ \t]+/, "", t); lt = tolower(t)
+      if (anon) { print "# CPX-disabled: " line; if (lt ~ /^<\/anonymous>/) anon = 0; next }
+      if (t == "" || lt ~ /^#/) { print; next }
+      if (noanon == "yes" && lt ~ /^<anonymous([ \t>]|$)/) { anon = 1; print "# CPX-disabled: " line; next }
+      if (lt ~ /^<\//) { if (depth > 0) depth--; print; next }
+      if (lt ~ /^</) { depth++; print; next }
+      if (depth == 0) {
+        split(lt, w, /[ \t]+/)
+        if (w[1] in key) {
+          if (!(w[1] in done)) { print key[w[1]] " " val[w[1]]; done[w[1]] = 1 }
+          next
+        }
+        if (ins == "yes" && !inserted && w[1] != "include" && w[1] != "loadmodule") { print; emit_missing(); next }
+      }
+      print
+    }
+    END { if (ins == "yes" && !inserted) emit_missing() }
+  ' "$f" > "$tmp"
+  if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+    ext_backup "$f"
+    cat "$tmp" > "$f"
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+ext_proftpd() {
+  local f=/etc/proftpd/proftpd.conf cf noanon="yes" anonmsg=", anonymous FTP blocks disabled"
+  local -a edited=()
+  [ -f "$f" ] && command -v proftpd >/dev/null 2>&1 || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: ProFTPD ---${N}"
+  case "${FTP_MODE:-local}" in anonymous|both) noanon="no" ;; esac
+  [ "${FTP_ANON_WRITE:-no}" = "yes" ] && noanon="no"
+  [ "$noanon" = "yes" ] || anonmsg=""
+  ext_proftpd_fix "$f" "ServerIdent=off|DefaultRoot=~|RootLogin=off|MaxLoginAttempts=3" "$noanon" yes && edited+=("$f")
+  for cf in /etc/proftpd/conf.d/*.conf; do
+    [ -f "$cf" ] || continue
+    ext_proftpd_fix "$cf" "ServerIdent=off|RootLogin=off" "$noanon" no && edited+=("$cf")
+  done
+  if [ "${#edited[@]}" -gt 0 ]; then
+    if proftpd -t >/dev/null 2>&1; then
+      for cf in "${edited[@]}"; do
+        ext_change "ftp" "$cf" "ProFTPD hardened" "ServerIdent off, users jailed to home (DefaultRoot ~), no root login, 3 login attempts$anonmsg"
+      done
+      ext_restart_or_restore proftpd "${edited[@]}"
+    else
+      for cf in "${edited[@]}"; do ext_restore "$cf"; done
+      ext_fail "ftp" "proftpd -t rejected the hardened configuration; restored"
+    fi
+  fi
+  grep -RqsiE '^[[:space:]]*TLSEngine[[:space:]]+on' /etc/proftpd 2>/dev/null || ext_todo "ftp" "ProFTPD has no TLS (TLSEngine on) - FTP passwords travel in clear text"
+  return 0
+}
+
+ext_pureftpd() {
+  local d=/etc/pure-ftpd/conf kv k v cur ch=0
+  local -a files=()
+  [ -d "$d" ] || return 0
+  command -v pure-ftpd >/dev/null 2>&1 || command -v pure-ftpd-wrapper >/dev/null 2>&1 || [ -x /usr/sbin/pure-ftpd ] || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: Pure-FTPd ---${N}"
+  for kv in NoAnonymous=yes ChrootEveryone=yes ProhibitDotFilesWrite=yes AnonymousCantUpload=yes; do
+    k="${kv%%=*}"
+    v="${kv#*=}"
+    if [ "$k" = "NoAnonymous" ]; then
+      case "${FTP_MODE:-local}" in anonymous|both) continue ;; esac
+    fi
+    [ "$k" = "AnonymousCantUpload" ] && [ "${FTP_ANON_WRITE:-no}" = "yes" ] && continue
+    cur=""
+    [ -f "$d/$k" ] && cur=$(tr -d '[:space:]' 2>/dev/null < "$d/$k")
+    [ "${cur,,}" = "$v" ] && continue
+    ext_backup "$d/$k"
+    printf '%s\n' "$v" > "$d/$k" && chmod 644 "$d/$k" 2>/dev/null
+    ext_change "ftp" "$d/$k" "set to $v" "Pure-FTPd hardening"
+    files+=("$d/$k")
+    ch=1
+  done
+  [ "$ch" -eq 1 ] && ext_restart_or_restore pure-ftpd "${files[@]}"
+  return 0
+}
+
+ext_ftp_extra() {
+  ext_proftpd
+  ext_pureftpd
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 29: desktop/screen sharing (GNOME remote desktop, Vino, media/file sharing)
+# ---------------------------------------------------------------------
+ext_dconf_local_profile() {
+  local prof=/etc/dconf/profile/user base tmp
+  mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks 2>/dev/null || return 1
+  [ -f "$prof" ] && grep -qx 'system-db:local' "$prof" && return 0
+  base="$prof"
+  [ -f "$base" ] || base=/usr/share/dconf/profile/user
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  {
+    echo 'user-db:user'
+    [ -f "$base" ] && grep -vxE 'user-db:user|system-db:local' "$base" | grep -v '^[[:space:]]*$'
+    echo 'system-db:local'
+  } > "$tmp"
+  [ -f "$prof" ] && ext_backup "$prof"
+  cat "$tmp" > "$prof"
+  rm -f "$tmp"
+  chmod 644 "$prof" 2>/dev/null
+  return 0
+}
+
+ext_remote_desktop() {
+  local kf=/etc/dconf/db/local.d/98-cpx-sharing lk=/etc/dconf/db/local.d/locks/98-cpx-sharing f s tmp tmpl keepfiles=0
+  [ "${REQ_REMOTE_ACCESS:-no}" = "yes" ] && return 0
+  for s in vnc rdp vino vino-server gnome-remote-desktop remote-desktop remotedesktop screen-sharing desktop-sharing xrdp x11vnc; do
+    ext_word_in "$s" "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}" && return 0
+  done
+  for s in file-sharing rygel gnome-user-share media-sharing dlna samba smb; do
+    ext_word_in "$s" "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}" && keepfiles=1
+  done
+  echo -e "\n${CPX_CYAN}--- EXT: desktop/screen sharing ---${N}"
+  ext_svc_off gnome-remote-desktop.service "GNOME remote desktop / remote login not required by README"
+  if [ -e /usr/lib/systemd/user/gnome-remote-desktop.service ] || [ -e /lib/systemd/user/gnome-remote-desktop.service ]; then
+    if [ "$(systemctl --global is-enabled gnome-remote-desktop.service 2>/dev/null)" = "enabled" ]; then
+      systemctl --global disable gnome-remote-desktop.service >/dev/null 2>&1 && \
+        ext_change "remote" "gnome-remote-desktop.service (user)" "disabled for every user" "screen sharing not required by README"
+    fi
+    while IFS= read -r -d '' f <&3; do
+      rm -f -- "$f" && ext_change "remote" "$f" "removed" "per-user auto-start of GNOME remote desktop"
+    done 3< <(find /home /root -xdev -maxdepth 7 -path '*/.config/systemd/user/*' -name 'gnome-remote-desktop*.service' -type l -print0 2>/dev/null)
+  fi
+  pkill -f '/gnome-remote-desktop-daemon' >/dev/null 2>&1 && ext_change "remote" "gnome-remote-desktop-daemon" "stopped" "running screen-sharing server"
+  pkill -x vino-server >/dev/null 2>&1 && ext_change "remote" "vino-server" "stopped" "running VNC screen-sharing server"
+  command -v dconf >/dev/null 2>&1 || return 0
+  ls /usr/share/glib-2.0/schemas 2>/dev/null | grep -Eq '^org[.]gnome[.](Vino|desktop[.]remote-desktop|settings-daemon[.]plugins[.]sharing)' || return 0
+  ext_dconf_local_profile || return 0
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 0
+  tmpl=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || { rm -f "$tmp"; return 0; }
+  {
+    printf '[org/gnome/desktop/remote-desktop/rdp]\nenable=false\nview-only=true\n\n'
+    printf '[org/gnome/desktop/remote-desktop/vnc]\nenable=false\nview-only=true\n\n'
+    printf '[org/gnome/Vino]\nprompt-enabled=true\nrequire-encryption=true\nview-only=true\nnotify-on-connect=true\n\n'
+    printf '[org/gnome/settings-daemon/plugins/sharing/vino-server]\nenabled-connections=@as []\n\n'
+    printf '[org/gnome/settings-daemon/plugins/sharing/gnome-remote-desktop]\nenabled-connections=@as []\n'
+    if [ "$keepfiles" -eq 0 ]; then
+      printf '\n[org/gnome/settings-daemon/plugins/sharing/gnome-user-share-webdav]\nenabled-connections=@as []\n'
+      printf '\n[org/gnome/settings-daemon/plugins/sharing/rygel]\nenabled-connections=@as []\n'
+    fi
+  } > "$tmp"
+  {
+    printf '/org/gnome/desktop/remote-desktop/rdp/enable\n/org/gnome/desktop/remote-desktop/vnc/enable\n'
+    printf '/org/gnome/Vino/prompt-enabled\n/org/gnome/Vino/require-encryption\n'
+    printf '/org/gnome/settings-daemon/plugins/sharing/vino-server/enabled-connections\n'
+    printf '/org/gnome/settings-daemon/plugins/sharing/gnome-remote-desktop/enabled-connections\n'
+    if [ "$keepfiles" -eq 0 ]; then
+      printf '/org/gnome/settings-daemon/plugins/sharing/gnome-user-share-webdav/enabled-connections\n'
+      printf '/org/gnome/settings-daemon/plugins/sharing/rygel/enabled-connections\n'
+    fi
+  } > "$tmpl"
+  if cmp -s "$tmp" "$kf" && cmp -s "$tmpl" "$lk"; then
+    rm -f "$tmp" "$tmpl"
+    return 0
+  fi
+  cat "$tmp" > "$kf"
+  cat "$tmpl" > "$lk"
+  rm -f "$tmp" "$tmpl"
+  chmod 644 "$kf" "$lk" 2>/dev/null
+  chmod 755 /etc/dconf /etc/dconf/profile /etc/dconf/db /etc/dconf/db/local.d /etc/dconf/db/local.d/locks 2>/dev/null
+  if (umask 022; dconf update) >/dev/null 2>&1; then
+    find /etc/dconf/db -maxdepth 1 -type f -exec chmod 644 {} + 2>/dev/null
+    ext_change "remote" "$kf" "screen sharing off and locked" "GNOME RDP/VNC, Vino$([ "$keepfiles" -eq 0 ] && printf ', media and personal file sharing')"
+  else
+    ext_fail "remote" "dconf update failed - sharing keyfile written but not compiled"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 30: LibreOffice macro security (system-wide, locked) and per-user settings
+# ---------------------------------------------------------------------
+ext_office_macros() {
+  local d f h tmp n=0
+  local -a dirs=()
+  for d in /usr/lib/libreoffice/share/registry /usr/lib64/libreoffice/share/registry /opt/libreoffice*/share/registry; do
+    [ -d "$d" ] && [ -e "$d/main.xcd" ] && dirs+=("$d")
+  done
+  [ "${#dirs[@]}" -gt 0 ] || return 0
+  echo -e "\n${CPX_CYAN}--- EXT: LibreOffice macro security ---${N}"
+  for d in "${dirs[@]}"; do
+    f="$d/cpx-macro-security.xcd"
+    [ -f "$f" ] && continue
+    cat > "$f" <<'CPXXCD'
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
+<dependency file="main"/>
+<oor:component-data oor:name="Common" oor:package="org.openoffice.Office">
+<node oor:name="Security">
+<node oor:name="Scripting">
+<prop oor:name="MacroSecurityLevel" oor:finalized="true">
+<value>3</value>
+</prop>
+</node>
+</node>
+</oor:component-data>
+</oor:data>
+CPXXCD
+    chmod 644 "$f" 2>/dev/null
+    ext_change "office" "$f" "macro security Very High (locked for every user)" "only macros from trusted locations may run"
+  done
+  if pgrep -x soffice.bin >/dev/null 2>&1; then
+    ext_todo "office" "LibreOffice was open - its per-user macro setting was not checked (the locked system setting still applies)"
+    return 0
+  fi
+  while IFS= read -r h <&4; do
+    for f in "$h"/.config/libreoffice/*/user/registrymodifications.xcu; do
+      [ -f "$f" ] || continue
+      grep -Eq 'oor:name="MacroSecurityLevel"[^>]*><value>[012]</value>' "$f" || continue
+      tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || continue
+      sed -E 's#(oor:name="MacroSecurityLevel"[^>]*><value>)[012](</value>)#\13\2#g' "$f" > "$tmp"
+      if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+        ext_backup "$f"
+        cat "$tmp" > "$f" && n=$((n + 1))
+      fi
+      rm -f "$tmp"
+    done
+  done 4< <(ext_homes)
+  [ "$n" -gt 0 ] && ext_change "office" "$n LibreOffice profile(s)" "macro security raised to Very High" "registrymodifications.xcu"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# EXT 31: /etc/security/pwhistory.conf (pam 1.5+) mirrors the history rule
+# ---------------------------------------------------------------------
+ext_pwhistory_conf() {
+  local f=/etc/security/pwhistory.conf want="${PASSWORD_HISTORY:-5}" cur
+  [ -f "$f" ] || return 0
+  [[ "$want" =~ ^[0-9]+$ ]] && [ "$want" -ge 5 ] || want=5
+  cur=$(awk -F= 'tolower($1) ~ /^[ \t]*remember[ \t]*$/ { v = $2; gsub(/[ \t]/, "", v) } END { print v }' "$f" 2>/dev/null)
+  if ! [[ "$cur" =~ ^[0-9]+$ ]] || [ "$cur" -lt "$want" ]; then
+    ext_conf_set "$f" remember "$want" " = " && ext_change "pam" "$f" "remember = $want" "the last $want passwords cannot be reused (was ${cur:-unset})"
+  fi
+  if ! grep -Eq '^[[:space:]]*enforce_for_root([[:space:]]|$)' "$f"; then
+    ext_backup "$f"
+    ext_append_line "$f" "enforce_for_root" && ext_change "pam" "$f" "enforce_for_root" "root follows the password history rule too"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# Read-back checks for EXT 25-31 (called from sec_ext_health)
+# ---------------------------------------------------------------------
+ext_health_extra3() {
+  local out f
+  local -a roots=() left=()
+  mapfile -t roots < <(ext_webroots)
+  if [ "${#roots[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' f; do
+      ext_pkg_owned "$f" || left+=("$f")
+    done < <(find -H "${roots[@]}" -xdev -maxdepth 12 -type f \( -iname '*.php' -o -iname '*.php[0-9]' -o -iname '*.phtml' -o -iname '*.phar' -o -iname '*.inc' -o -iname '*.jsp' -o -iname '*.jspx' \) -size -2048k -print0 2>/dev/null | xargs -0 -r grep -lZEi -- "$CPX_RE_WEBSHELL" 2>/dev/null)
+    if [ "${#left[@]}" -eq 0 ]; then ext_hc "No web shells in the web roots" PASS
+    else ext_hc "No web shells in the web roots" FAIL "${left[*]:0:3}"; fi
+  fi
+  if command -v visudo >/dev/null 2>&1 && [ -f /etc/sudoers ] && [ -d /etc/sudoers.d ]; then
+    if grep -Eq '^[[:space:]]*[#@]includedir[[:space:]]+/etc/sudoers[.]d/?[[:space:]]*$' /etc/sudoers; then ext_hc "sudo reads /etc/sudoers.d" PASS
+    else ext_hc "sudo reads /etc/sudoers.d" FAIL "#includedir line missing"; fi
+    out=$(grep -rhsE '^[[:space:]]*Defaults([^#]*[[:space:],])?(visiblepw|setenv|pwfeedback)([[:space:],]|$)' /etc/sudoers /etc/sudoers.d 2>/dev/null | head -n 2 | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "No visiblepw/setenv/pwfeedback sudo defaults" PASS
+    else ext_hc "No visiblepw/setenv/pwfeedback sudo defaults" FAIL "$out"; fi
+  fi
+  out=""
+  while IFS= read -r -d '' f; do
+    ext_pkg_owned "$f" && continue
+    grep -Eiq '^[[:space:]]*Result(Any|Inactive|Active)[[:space:]]*=[[:space:]]*yes' "$f" && grep -Eiq '^[[:space:]]*Identity[[:space:]]*=.*unix-(user|group):[*]' "$f" && out="$out $f"
+  done < <(find /etc/polkit-1/localauthority /var/lib/polkit-1/localauthority -xdev -type f -name '*.pkla' -print0 2>/dev/null)
+  if [ -d /etc/polkit-1 ]; then
+    if [ -z "$out" ]; then ext_hc "No polkit rule gives everyone password-free admin" PASS
+    else ext_hc "No polkit rule gives everyone password-free admin" FAIL "$out"; fi
+  fi
+  if [ -f /etc/proftpd/proftpd.conf ] && command -v proftpd >/dev/null 2>&1; then
+    if grep -Eiq '^[[:space:]]*DefaultRoot[[:space:]]+~' /etc/proftpd/proftpd.conf; then ext_hc "ProFTPD jails users to their home (DefaultRoot ~)" PASS
+    else ext_hc "ProFTPD jails users to their home (DefaultRoot ~)" FAIL "/etc/proftpd/proftpd.conf"; fi
   fi
   return 0
 }
@@ -9361,6 +9969,8 @@ echo "Extension changes: /var/log/cp-ext/changes.tsv"
 echo "Extension manual checklist: /var/log/cp-ext/manual-checklist.txt   <- review this next"
 echo "Extension verification: /var/log/cp-ext/health.txt"
 [ -s /root/cp-ext-generated-passwords.txt ] && echo "Generated passwords: /root/cp-ext-generated-passwords.txt (root only)"
-[ "${CPX_BG_UPGRADE:-no}" = "yes" ] && echo "Background updates : /var/log/cp-apt-upgrade.log (wait for CP_UPGRADE_DONE before rebooting)"
+if [ "${CPX_BG_UPGRADE:-no}" = "yes" ]; then
+  echo "Background updates  : /var/log/cp-apt-upgrade.log (check for CP_UPGRADE_DONE or CP_UPGRADE_FAILED)"
+fi
 
 
