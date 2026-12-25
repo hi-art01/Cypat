@@ -70,8 +70,10 @@ computer. They make big system changes.
        - programs the README says to keep or install
   3. Close Firefox and other browsers. The script closes Firefox anyway, so
      save anything that is open in it.
-  4. Take a VM snapshot if competition rules allow it. Logs and settings
-     backups cannot restore deleted accounts, home directories or media.
+  4. Take a VM snapshot (if the rules allow it). The scripts are aggressive:
+     they fix or switch off what looks wrong instead of only telling you.
+     There is no undo switch. If something the README needs breaks and
+     Step 7 does not help, go back to the snapshot.
   5. For a preview with no hardening, use the file for your image and
      replace these example names and services with your README values.
      Run the command from the folder containing the script.
@@ -173,14 +175,24 @@ computer. They make big system changes.
 ------------------------------------------------------------------------------
 
   Check the image README before you approve any change. The normal
-  interactive run asks for confirmation once after the summary.
+  interactive run asks for confirmation once after the summary. (The Server
+  script also asks at the very start: type YES once the Forensics Questions
+  are answered and saved.)
 
   USERS
-    Windows uses comma-separated login names. Enter standard users first,
-    then administrators. An existing name can contain spaces. To add a new
-    account with spaces in its login name, create it manually first.
-    Linux accepts commas or spaces. Include every authorized account in
-    the first list, then enter only administrators in the second.
+    Fastest: copy the whole account list out of the README (administrators
+    and users, WITH the headings), paste it at the first question and press
+    Enter. Press Enter once more if it says "press Enter to continue". The
+    script skips the passwords in the list and shows what it understood:
+        Understood - administrators: ...
+        Understood - standard users: ...
+    Compare those two lines with the README before you go on.
+
+    Or type the names. Windows uses comma-separated login names: standard
+    users first, then administrators. An existing name can contain spaces.
+    To add a new account with spaces in its login name, create it by hand
+    first. Linux accepts commas or spaces: every authorized account in the
+    first list, then only the administrators in the second.
     A partial list can cause real accounts to be deleted. If unsure, run
     the preview first. On Linux, --unlisted lock keeps home directories.
 
@@ -218,6 +230,11 @@ computer. They make big system changes.
   example Firefox, Thunderbird, Notepad++. Hacking tools and games are
   removed anyway.
 
+  PROGRAMS THAT ARE NOT ALLOWED - the script lists the programs somebody
+  added to the image, with a number in front of each. Type the numbers of
+  the ones the README does not allow or that clearly do not belong there,
+  for example  2,5-7 . They are removed. Press Enter for none.
+
   "OTHER SPECIFIC INSTRUCTIONS?" - press Enter (= no) unless the README
   mentions things like extra firewall ports, a password policy, a time
   zone, extra prohibited programs, users to lock, or files that must not
@@ -242,6 +259,11 @@ computer. They make big system changes.
      fix by itself - do those by hand.
        Windows: C:\CP-Notes\CP-Manual-Checklist.txt
        Linux:   /var/log/cp-ext/manual-checklist.txt
+     Windows: if the list says "Restart the VM and run this script again",
+     a security service (such as the firewall) had been switched off and
+     was repaired. Restart, then run the script once more with
+     -KeepPasswords (Step 8). Until then the final check shows a FAIL
+     for the firewall. That is expected.
   2. Check the generated passwords file, even if you entered a password.
      Windows can fall back to a generated password if the policy rejects
      the one you entered.
@@ -284,11 +306,22 @@ computer. They make big system changes.
              (Debian: /var/backups/cp-rollback-<date>)
 
   Files that were MOVED away, not deleted (web shells, phpinfo pages and
-  database dumps in web folders, setup files that hold passwords, backdoor
-  rules):
+  database dumps in web folders, files that hold passwords, backdoor
+  rules, fake Windows programs, custom start-up scripts, hacking tool
+  archives):
     Windows: C:\CP-Notes\quarantine
     Linux:   the ext-quarantine folder inside the Linux backup folder above
   If the README needs one of them, copy it back.
+
+  Custom services, scheduled jobs and start-up programs (ones that are not
+  part of Windows or of a Linux package) are switched off, because planted
+  backdoors look exactly like that. If the README needs one, type its name
+  under CRITICAL SERVICES. To switch one on again after the run:
+    Windows: services.msc or Task Scheduler > right-click > Enable / Start
+             (a service: Properties > Startup type > Automatic first)
+    Linux:   sudo systemctl enable --now NAME
+             For a scheduled job: remove the # the script put in front of
+             the line (sudo crontab -e -u USER, or the file in /etc/cron.d).
 
 
 ------------------------------------------------------------------------------
@@ -341,6 +374,11 @@ computer. They make big system changes.
 
   Windows: the window closed and you missed the result
     Read the logs listed in Step 7.
+
+  Windows: a program lost network access after the run
+    The script closes firewall ports that attackers like to use (such as
+    Telnet, VNC and SNMP) unless you list them. If the README needs one,
+    run the script again and enter the port under "Extra inbound PORTS".
 
   Windows: an uninstaller window opens and waits
     Some programs ignore the silent-uninstall switch. Click through it
