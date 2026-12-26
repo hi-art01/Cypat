@@ -259,6 +259,11 @@ computer. They make big system changes.
      fix by itself - do those by hand.
        Windows: C:\CP-Notes\CP-Manual-Checklist.txt
        Linux:   /var/log/cp-ext/manual-checklist.txt
+     Do the lines about accounts, passwords and programs first; they score
+     most often. Things that need no fix are kept apart, in case a question
+     asks about them:
+       Windows: C:\CP-Notes\CP-Info-Notes.txt
+       Linux:   /var/log/cp-ext/info-notes.txt
      Windows: if the list says "Restart the VM and run this script again",
      a security service (such as the firewall) had been switched off and
      was repaired. Restart, then run the script once more with
@@ -312,6 +317,17 @@ computer. They make big system changes.
     Windows: C:\CP-Notes\quarantine
     Linux:   the ext-quarantine folder inside the Linux backup folder above
   If the README needs one of them, copy it back.
+
+  Windows browsers: only the ad blocker uBlock can be used as an extension
+  in Chrome, Edge and Brave. If the README asks for another one, add it with the word
+  extension under PROGRAMS TO KEEP, for example  Dark Reader extension .
+  After a run you can also delete the registry key
+  ExtensionInstallBlocklist under HKLM\SOFTWARE\Policies\Google\Chrome (or
+  the same key of Edge or Brave).
+
+  SQL Server: the script can only secure it when your Windows account is a
+  database administrator there. If not, the checklist tells you what to do.
+  The login "sa" is disabled unless a program is using it at that moment.
 
   Custom services, scheduled jobs and start-up programs (ones that are not
   part of Windows or of a Linux package) are switched off, because planted
@@ -400,6 +416,12 @@ computer. They make big system changes.
     Check Step 7 and the log. A failed save prevents the generated
     password from being applied. Review failed or skipped accounts before
     signing out.
+
+  A website or database stopped working after the run
+    The script checks its changes to Apache and Nginx and puts the old file
+    back if the program refuses them. For PHP it blocks functions that start
+    other programs. If a web page needs one, remove it from the line
+    disable_functions in php.ini and restart the web server.
 
   A service the README needs stopped working
     Turn it back on (Windows: services.msc; Linux: sudo systemctl enable

@@ -2449,7 +2449,7 @@ if (Confirm-Prompt "Apply Windows Server Security Options, LSA, CAD & LDAP Harde
 
     if ($IsDomainController) {
         Set-RegProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LDAPServerIntegrity' 2
-        Set-RegProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 1
+        Set-RegProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 2
         Info "LDAP Signing and Channel Binding enforced on Domain Controller"
     }
 }
@@ -4132,6 +4132,7 @@ function Add-CpxChange {
 }
 
 function Add-CpxTodo([string]$Text) {
+    $Text = ($Text -replace '\s*[\r\n]+\s*', ' ').Trim()
     if ($script:CpxTodo.Contains($Text)) { return }
     $script:CpxTodo.Add($Text)
     Warn "[EXT:REVIEW] $Text"
@@ -4418,6 +4419,11 @@ function Test-CpxWeakPolEntry([string]$Key, [string]$Name, $Data) {
     if ($k -eq 'software\policies\microsoft\windows nt\terminal services' -and $n -in @('fallowunsolicited', 'fallowunsolicitedfullcontrol', 'fallowtogethelp', 'fallowfullcontrol') -and $num -eq 1) { return 'policy enables Remote Assistance' }
     if ($k -eq 'software\policies\microsoft\windows\installer' -and $n -eq 'alwaysinstallelevated' -and $num -eq 1) { return 'policy enables AlwaysInstallElevated' }
     if ($k -eq 'software\microsoft\windows\currentversion\policies\system' -and $n -eq 'enablelua' -and $num -eq 0) { return 'policy disables UAC' }
+    if ($k -eq 'software\microsoft\windows\currentversion\policies\system' -and $n -in @('disabletaskmgr', 'disableregistrytools', 'disablechangepassword', 'disablelockworkstation') -and $num -ge 1) { return 'policy blocks an administration tool' }
+    if ($k -match '^software\\microsoft\\windows\\currentversion\\policies\\explorer(\\(disallowrun|restrictrun))?$' -and ($k -match 'run$' -or ($n -in @('disallowrun', 'restrictrun', 'nosecuritytab', 'nocontrolpanel', 'nodrives', 'noviewondrive', 'nowindowsupdate') -and $num -ge 1))) { return 'policy blocks programs or settings' }
+    if ($k -eq 'software\policies\microsoft\windows\system' -and $n -eq 'disablecmd' -and $num -ge 1) { return 'policy blocks the command prompt' }
+    if ($k -eq 'software\policies\microsoft\windows\control panel\desktop' -and $n -in @('screensaveactive', 'screensaverissecure') -and $num -eq 0) { return 'policy switches the screen lock off' }
+    if ($k -eq 'software\microsoft\windows\currentversion\policies\attachments' -and $n -eq 'savezoneinformation' -and $num -eq 1) { return 'policy removes the mark of downloaded files' }
     return $null
 }
 
@@ -4653,7 +4659,9 @@ function Invoke-CpxHealth {
     $reasserted = [System.Collections.Generic.List[string]]::new()
     $bad = [System.Collections.Generic.List[string]]::new()
     $total = 0; $ok = 0
-    foreach ($e in $script:CpxExpect.ToArray()) {
+    $latest = [ordered]@{}
+    foreach ($e in $script:CpxExpect) { $latest["$($e.Path)|$($e.Name)".ToLowerInvariant()] = $e }
+    foreach ($e in $latest.Values) {
         $total++
         $cur = Get-CpxRegValue $e.Path $e.Name
         if ($null -eq $cur -or -not (Test-CpxValueEqual $cur $e.Value)) {
@@ -4854,7 +4862,7 @@ $script:CpxWebShellLeft = @()
             Set-CpxReg $nlKey 'RefusePasswordChange' 0 -Area 'DomainController'
             Remove-CpxRegValue $nlKey 'VulnerableChannelAllowList' 'DomainController'
             Set-CpxReg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LDAPServerIntegrity' 2 -Area 'DomainController'
-            Set-CpxReg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 1 -Area 'DomainController'
+            Set-CpxReg 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' 'LdapEnforceChannelBinding' 2 -Area 'DomainController'
             $dsrm = Get-CpxRegValue $lsaKey 'DsrmAdminLogonBehavior'
             if ($null -ne $dsrm -and "$dsrm" -ne '0') { Set-CpxReg $lsaKey 'DsrmAdminLogonBehavior' 0 -Area 'DomainController' }
         }
@@ -5393,7 +5401,7 @@ $script:CpxWebShellLeft = @()
     # -----------------------------------------------------------------
     # F. Accounts: hidden '$' accounts, flags, groups
     # -----------------------------------------------------------------
-    if (-not $cpxListsProvided) {
+    if (-not $cpxListsProvided -or $KeepPasswords) {
         Add-CpxTodo 'Review authorized accounts for missing or expired passwords. No sign-in attempts were made.'
     }
 
@@ -5584,6 +5592,8 @@ $script:CpxWebShellLeft = @()
             if ([bool]$sp[2]) { continue }
             Disable-CpxService $sp[0] $sp[1]
         }
+    } catch { Warn "EXT step G (services) error: $($_.Exception.Message)" }
+    try {
         # Remote-control tools (prohibited software unless the README lists them)
         $ratRx = '(?i)(TeamViewer|AnyDesk|TightVNC|UltraVNC|RealVNC|VNC Server|uvnc|Radmin|Ammyy|Remote Utilities|NetSupport|DameWare|LogMeIn|ScreenConnect|ConnectWise Control|Chrome Remote Desktop|chromoting|RustDesk|Splashtop|SimpleHelp|Mesh ?Agent)'
         foreach ($rs in @(Get-Service -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName) $($_.Name)" -match $ratRx })) {
@@ -6885,6 +6895,8 @@ $script:CpxWebShellLeft = @()
                 else { Add-CpxTodo "AppCertDlls loads $dll into every program. Remove it if the README does not need it." }
             }
         }
+    } catch { Warn "EXT step R2 (start-up values) error: $($_.Exception.Message)" }
+    try {
         # Programs started before Windows itself. Only entries that are not 'autocheck ...' are taken out.
         $smK = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
         $beNow = Get-CpxRegValue $smK 'BootExecute'
@@ -6895,6 +6907,8 @@ $script:CpxWebShellLeft = @()
             if (@($beKeep | Where-Object { $_ -match '^\s*autocheck\s' }).Count -eq 0) { $beKeep = @('autocheck autochk *') + $beKeep }
             Set-CpxReg $smK 'BootExecute' ([string[]]$beKeep) 'MultiString' -Area 'Persistence'
         }
+    } catch { Warn "EXT step R2 (start-up values) error: $($_.Exception.Message)" }
+    try {
         # Silent-process-exit monitors (GlobalFlag 0x200) start a second program when the first one closes
         $ifK = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
         $ifRoot = Open-CpxRegKey $ifK $false
@@ -7013,6 +7027,8 @@ $script:CpxWebShellLeft = @()
             $rk = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
             if ("$(Get-CpxRegValue $rk $vn)" -match '^[1-9]') { Remove-CpxRegValue $rk $vn 'SystemPolicy' }
         }
+    } catch { Warn "EXT step R5 (planted policies) error: $($_.Exception.Message)" }
+    try {
         # Remote Desktop: strongest transport on the listener itself, no program started for every session
         $rdpK = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
         if ($null -ne (Get-CpxRegValue $rdpK 'PortNumber')) {
@@ -7189,6 +7205,8 @@ $script:CpxWebShellLeft = @()
                 @('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager', 'CWDIllegalInDllSearch', 2)
             )) { Set-CpxReg $sv[0] $sv[1] $sv[2] -Area 'Benchmark' -Quiet }
         Set-CpxReg "$polN\MitigationOptions" 'MitigationOptions_FontBocking' '1000000000000' 'String' -Area 'Benchmark' -Quiet
+    } catch { Warn "EXT step S (more benchmark settings) error: $($_.Exception.Message)" }
+    try {
         # Planted values that switch a protection off
         foreach ($sv in @(@('HKLM:\SYSTEM\CurrentControlSet\Control\Lsa', 'DisableLoopbackCheck'), @('HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters', 'DisableStrictNameChecking'))) {
             if ("$(Get-CpxRegValue $sv[0] $sv[1])" -match '^[1-9]') { Set-CpxReg $sv[0] $sv[1] 0 -Area 'Benchmark' }

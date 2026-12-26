@@ -780,6 +780,7 @@ apply_age_specs() {
     spec=$(trim_ws "$spec"); [ -n "$spec" ] || continue
     user=$(trim_ws "${spec%%:*}"); days=$(trim_ws "${spec#*:}")
     if id "$user" >/dev/null 2>&1 && [[ "$days" =~ ^[0-9]+$ ]]; then
+      if [ "$flag" = "-M" ]; then ext_unexpire "$user" "$days" || true; fi
       chage "$flag" "$days" "$user" >/dev/null 2>&1 && record_change "Set $label for $user to $days"
     else
       warn "Invalid $label spec: $spec"
@@ -2558,6 +2559,7 @@ sec_passwords() {
     set_kv "USERGROUPS_ENAB" "yes" /etc/login.defs " "
     useradd -D -f 30 2>/dev/null || true
     for u in $(awk -F: '(($3>=1000 && $3<65534) || $3==0) {print $1}' /etc/passwd); do
+      ext_unexpire "$u" "$MAX_DAYS" || true
       chage -m "$MIN_DAYS" -M "$MAX_DAYS" -W "$WARN_DAYS" "$u" 2>/dev/null || true
       [ "$u" != "root" ] && chage -I 30 "$u" 2>/dev/null || true
     done
@@ -8908,7 +8910,7 @@ ext_integrity() {
     return 0
   fi
   for pkg in "${pkgs[@]:0:15}"; do
-    if DEBIAN_FRONTEND=noninteractive timeout 600 apt-get install -y --reinstall -o Dpkg::Options::=--force-confold "$pkg" >/dev/null 2>&1; then
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold "$pkg" </dev/null >/dev/null 2>&1; then
       left=$(dpkg --verify "$pkg" 2>/dev/null | grep -Ev "$re_conf")
       if [ -z "$left" ]; then ext_change "integrity" "$pkg" "reinstalled" "package files had been modified"
       else ext_todo "integrity" "$pkg still has modified files after reinstall"; fi
@@ -12047,7 +12049,3770 @@ ext_health_extra5() {
   fi
   return 0
 }
+
+
+# ===================== CPX6: more servers, display access, swapped programs, web apps =====================
+CPX6_RAN="no"
+CPX_NOTES="$CPX_DIR/info-notes.txt"
+
+# ext_note AREA MESSAGE: worth knowing, but nothing to decide. Goes to info-notes.txt, not to the checklist.
+ext_note() {
+  local area="$1" msg="$2"
+  grep -qxF -- "[$area] $msg" "$CPX_NOTES" 2>/dev/null && return 0
+  echo "[$area] $msg" >> "$CPX_NOTES" 2>/dev/null || true
+  { echo "$(date +%T) [NOTE] [$area] $msg" >> "$LOG"; } 2>/dev/null || true
+  return 0
+}
+
+# ext_unexpire USER MAXDAYS: a password older than the new limit would be expired at once (and locked 30 days
+# later), which can shut the README users and the operator out of login and sudo. Start its age today instead.
+ext_unexpire() {
+  local u="$1" maxd="$2" last today
+  command -v chage >/dev/null 2>&1 || return 1
+  [[ "$maxd" =~ ^[0-9]+$ ]] || return 1
+  last=$(getent shadow "$u" 2>/dev/null | cut -d: -f3)
+  # 0 means "must change at next login", which the README may have asked for
+  [[ "$last" =~ ^[0-9]+$ ]] && [ "$last" -gt 0 ] || return 1
+  today=$(( $(date +%s) / 86400 ))
+  [ $((last + maxd)) -le "$today" ] || return 1
+  chage -d "$today" "$u" >/dev/null 2>&1 || return 1
+  ext_change "accounts" "$u" "password age starts today" "it was $((today - last)) days old and would have expired at once"
+}
+
+ext_shell_syntax_ok() {
+  local chk="bash"
+  case "$1" in /etc/profile|/etc/profile.d/*|*/.profile|*/.xprofile|*/.xsessionrc|*/.xsession|*/.xinitrc) chk="sh" ;; *zsh*|*/.zprofile|*/.zlogin) chk="zsh" ;; esac
+  command -v "$chk" >/dev/null 2>&1 || return 0
+  "$chk" -n "$1" >/dev/null 2>&1
+}
+
+# ext_shell_comment FILE AREA PREDICATE: like ext_comment_lines, but leaves ':' behind so that an "if" with a
+# single line in it stays valid. A file that no longer parses afterwards gets its previous content back.
+ext_shell_comment() {
+  local f="$1" area="$2" pred="$3" line lc ind tmp prev ok="no" n=0
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  case "$f" in
+    /etc/environment|*/environment.d/*|/etc/default/*|*.fish|*csh*|*/.tcshrc|*.desktop) ext_comment_lines "$f" "$area" "$pred"; return $? ;;
+  esac
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  prev=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || { rm -f "$tmp"; return 1; }
+  while IFS= read -r line <&3 || [ -n "$line" ]; do
+    lc="${line#"${line%%[![:space:]]*}"}"
+    case "$lc" in ": # CPX-disabled"*|"#"*) printf '%s\n' "$line" >> "$tmp"; continue ;; esac
+    if "$pred" "$line" "$f"; then
+      ind="${line%"$lc"}"
+      printf '%s: # CPX-disabled: %s\n' "$ind" "$lc" >> "$tmp"
+      n=$((n + 1))
+      continue
+    fi
+    printf '%s\n' "$line" >> "$tmp"
+  done 3< "$f"
+  if [ "$n" -eq 0 ]; then rm -f "$tmp" "$prev"; return 1; fi
+  cat "$f" > "$prev"
+  ext_shell_syntax_ok "$f" && ok="yes"
+  ext_backup "$f"
+  command -v chattr >/dev/null 2>&1 && chattr -ia -- "$f" 2>/dev/null
+  cat "$tmp" > "$f"
+  if [ "$ok" = "yes" ] && ! ext_shell_syntax_ok "$f"; then
+    cat "$prev" > "$f"
+    rm -f "$tmp" "$prev"
+    ext_todo "$area" "Suspicious lines inside a larger block of $f - remove them by hand"
+    return 1
+  fi
+  rm -f "$tmp" "$prev"
+  ext_change "$area" "$f" "disabled $n line(s)" "search for CPX-disabled in the file"
+  return 0
+}
+
+# ext6_sed FILE AREA WHAT CHECK SED-ARGS...: sed edit that is logged, backed up and undone when CHECK FILE fails.
+ext6_sed() {
+  local f="$1" area="$2" what="$3" chk="$4" tmp prev
+  shift 4
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  if ! sed -E "$@" "$f" > "$tmp" 2>/dev/null || [ ! -s "$tmp" ] || cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 1; fi
+  prev=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || { rm -f "$tmp"; return 1; }
+  cat "$f" > "$prev"
+  ext_backup "$f"
+  cat "$tmp" > "$f"
+  if [ -n "$chk" ] && ! "$chk" "$f"; then
+    cat "$prev" > "$f"
+    rm -f "$tmp" "$prev"
+    ext_fail "$area" "$f did not pass its syntax check after '$what'; restored"
+    return 1
+  fi
+  rm -f "$tmp" "$prev"
+  ext_change "$area" "$f" "$what"
+  return 0
+}
+
+ext6_php_ok() { command -v php >/dev/null 2>&1 || return 0; php -l "$1" >/dev/null 2>&1; }
+
+# ext6_wanted WORD...: true when the README software/service list names one of the words.
+ext6_wanted() {
+  local a w
+  for a in "$@"; do
+    for w in ${REQUIRED_SOFTWARE:-} ${KEEP_SERVICES:-}; do
+      w="${w,,}"
+      [ "${#w}" -ge 3 ] || continue
+      [[ "$w" == *"$a"* || "$a" == *"$w"* ]] && return 0
+    done
+  done
+  return 1
+}
+
+# --- helpers used by the CPX2-CPX5 steps -------------------------------------------------------------------
+ext6_rogue_pam_module() {
+  local f="$1"
+  ext_may_destroy || return 1
+  ext_protected_path "$f" && return 0
+  # A module that a PAM file still names stays: removing it could stop every login.
+  grep -RqsF -- "${f##*/}" /etc/pam.d 2>/dev/null && return 1
+  ext_quarantine "$f" "PAM module that no package installed"
+}
+
+ext6_rogue_nss_lib() {
+  local f="$1" n line new w
+  ext_may_destroy || return 1
+  ext_protected_path "$f" && return 0
+  n="${f##*/}"; n="${n#libnss_}"; n="${n%%.so*}"; n="${n%%-[0-9]*}"
+  [ -n "$n" ] || return 1
+  case "$n" in files|compat|dns|db|hesiod|nis|nisplus|systemd|resolve|myhostname|mymachines|mdns*|sss|ldap|winbind|wins|extrausers|libvirt*) return 1 ;; esac
+  if grep -Eq "^[[:space:]]*[a-z_]+:.*[[:space:]]$n([[:space:]]|\$)" /etc/nsswitch.conf 2>/dev/null; then
+    new=""
+    while IFS= read -r line <&5 || [ -n "$line" ]; do
+      case "$line" in
+        [a-z]*:*)
+          if [[ " $line " == *[[:space:]]"$n"[[:space:]]* ]]; then
+            w=$(printf '%s' "$line" | sed -E "s/[[:space:]]+$n([[:space:]]+[[][^]]*[]])?([[:space:]]|\$)/\\2/g")
+            case "${w#*:}" in *[a-z]*) line="$w" ;; *) line="${w%%:*}: files" ;; esac
+          fi ;;
+      esac
+      new="$new$line"$'\n'
+    done 5< /etc/nsswitch.conf
+    ext_backup /etc/nsswitch.conf
+    printf '%s' "$new" > /etc/nsswitch.conf
+    if ! getent passwd root >/dev/null 2>&1; then
+      ext_restore /etc/nsswitch.conf
+      ext_fail "integrity6" "Account lookups failed without '$n' in /etc/nsswitch.conf; restored"
+      return 1
+    fi
+    ext_change "integrity6" "/etc/nsswitch.conf" "removed name source '$n'" "its library belongs to no package"
+  fi
+  ext_quarantine "$f" "name-lookup library that no package installed"
+}
+
+ext6_nat_bad() { [[ "$1" == "-A "* ]] && [[ "$1" =~ (REDIRECT|DNAT) ]] && [[ ! "$1" =~ (DOCKER|CNI|LIBVIRT|KUBE|LXC|lxdbr|virbr|docker0|br-) ]]; }
+
+# Port redirects in the NAT table send connections to another program or computer. Returns 0 when none are left.
+ext6_nat_redirects() {
+  local nm="$1" rule f
+  ext_may_destroy || return 1
+  [ "${REQ_VPN:-no}" = "yes" ] || [ "${REQ_PROXY:-no}" = "yes" ] || ext6_wanted docker kubernetes k3s libvirt router gateway nat && return 1
+  while IFS= read -r rule <&5; do
+    ext6_nat_bad "$rule" || continue
+    # xargs understands the quotes iptables prints around comments
+    printf '%s\n' "-D ${rule#-A }" | xargs "$nm" -t nat 2>/dev/null && ext_change "firewall6" "$nm nat" "removed port redirect" "$rule"
+  done 5< <("$nm" -t nat -S 2>/dev/null)
+  for f in /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/ufw/before.rules /etc/ufw/before6.rules; do
+    [ -f "$f" ] && ext_comment_lines "$f" "firewall6" ext6_nat_bad
+  done
+  ! "$nm" -t nat -S 2>/dev/null | grep -E 'REDIRECT|DNAT|MASQUERADE' | grep -qvE 'DOCKER|CNI|LIBVIRT|KUBE'
+}
+
+ext6_web_uses_cgi() {
+  local mod="$1" d
+  if [ "$mod" != "include" ] && [ -n "$(ls -A /usr/lib/cgi-bin 2>/dev/null | head -n 1)" ]; then
+    [ "${REQ_WEB:-no}" = "yes" ] || [ "${REQ_APACHE:-no}" = "yes" ] && return 0
+  fi
+  while IFS= read -r d <&5; do
+    if [ "$mod" = "include" ]; then find -H "$d" -xdev -maxdepth 8 -type f -name '*.shtml' 2>/dev/null | head -n 1 | grep -q . && return 0
+    else find -H "$d" -xdev -maxdepth 8 -type f \( -name '*.cgi' -o -path '*/cgi-bin/*' \) 2>/dev/null | head -n 1 | grep -q . && return 0; fi
+  done 5< <(ext_webroots)
+  return 1
+}
+
+# A web config file with passwords: only its owner and the web server group may read it.
+ext6_web_conf() {
+  local f="$1" grp own
+  own=$(stat -c %U -- "$f" 2>/dev/null)
+  grp=$(stat -c %G -- "$f" 2>/dev/null)
+  if [ "$own" != "www-data" ] && [ "$grp" != "www-data" ]; then
+    getent group www-data >/dev/null 2>&1 || return 0
+    chgrp www-data -- "$f" 2>/dev/null || return 0
+    chmod g+r -- "$f" 2>/dev/null
+  fi
+  ext_tighten 640 "$f"
+}
+
+# Returns 0 when a secret inside a web folder was dealt with.
+ext6_web_secret() {
+  local f="$1" b="${1##*/}"
+  case "${b,,}" in
+    config.php|settings.py|database.yml|application.properties) ext6_web_conf "$f"; return 0 ;;
+    .env)
+      ext6_web_conf "$f"
+      # The Apache part already refuses to send .env files
+      [ -e /etc/apache2/conf-enabled/cpx-hardening.conf ] && ! systemctl is-active --quiet nginx 2>/dev/null && return 0
+      return 1 ;;
+    adminer*.php|id_rsa|*.kdbx|*.pfx)
+      ext_may_destroy && ! ext_tool_required "$b" && ext_quarantine "$f" "database admin tool or private key inside the web site" && return 0
+      return 1 ;;
+  esac
+  ext6_web_conf "$f"
+  return 1
+}
+
+# ext6_sshd_drop_line REGEX: comment out matching sshd lines; undone when sshd no longer accepts the file.
+CPX6_RE=""
+ext6_re_line() { [[ "$1" =~ ^[[:space:]]*$CPX6_RE([[:space:]]|$) ]]; }
+ext6_sshd_drop_line() {
+  local f prev
+  CPX6_RE="$1"
+  for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    [ -f "$f" ] || continue
+    prev=$(cat "$f")
+    ext_comment_lines "$f" "ssh6" ext6_re_line || continue
+    sshd -t >/dev/null 2>&1 && continue
+    printf '%s\n' "$prev" > "$f"
+    ext_fail "ssh6" "sshd rejected the change to $f; restored"
+  done
+  return 0
+}
+
+# Run the source-list repair again and report whether an unverified source is still switched on.
+ext6_apt_untrust() {
+  local f
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do ext_sources_fix_list "$f"; done
+  for f in /etc/apt/sources.list.d/*.sources; do ext_sources_fix_deb822 "$f"; done
+  ! grep -RhsE '^[[:space:]]*deb(-src)?[[:space:]]+[[][^]]*trusted=yes' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | grep -q .
+}
+
+ext6_rsyslog_listen_bad() {
+  local low="${1,,}"
+  low="${low#"${low%%[![:space:]]*}"}"
+  case "$low" in
+    'module('*imtcp*')'*|'module('*imudp*')'*|'module('*imrelp*')'*|'input('*imtcp*')'*|'input('*imudp*')'*|'input('*imrelp*')'*) return 0 ;;
+    '$modload'*imtcp*|'$modload'*imudp*|'$modload'*imrelp*|'$inputtcpserverrun'*|'$udpserverrun'*|'$udpserveraddress'*|'$inputrelpserverrun'*|'$inputtcpmaxsessions'*) return 0 ;;
+  esac
+  return 1
+}
+
+ext6_rsyslog_network() {
+  local f ch=0 line ok="no"
+  local -a files=() prev=()
+  [ -f /etc/rsyslog.conf ] || return 0
+  if ! ext6_wanted syslog rsyslog logserver && ! ext_port_readme_allowed 514 udp && ! ext_port_readme_allowed 514 tcp; then
+    command -v rsyslogd >/dev/null 2>&1 && rsyslogd -N1 >/dev/null 2>&1 && ok="yes"
+    for f in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      line=$(cat "$f")
+      if ext_comment_lines "$f" "logging6" ext6_rsyslog_listen_bad; then ch=1; files+=("$f"); prev+=("$line"); fi
+    done
+    if [ "$ch" -eq 1 ]; then
+      if [ "$ok" = "yes" ] && ! rsyslogd -N1 >/dev/null 2>&1; then
+        for ch in "${!files[@]}"; do printf '%s\n' "${prev[$ch]}" > "${files[$ch]}"; done
+        ext_todo "logging6" "rsyslog accepts log messages from the network - switch the imtcp/imudp lines off by hand (${files[*]})"
+      else
+        systemctl try-restart rsyslog >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  line=$(grep -RhsE '^[[:space:]]*[^#$[:space:]][^#]*[[:space:]]@@?[][A-Za-z0-9.:-]+' /etc/rsyslog.conf /etc/rsyslog.d 2>/dev/null | head -n 3 | tr '\n' ' ')
+  [ -n "$line" ] && ext_todo "logging6" "Logs are sent to another computer - remove the line unless the README asks for it: ${line:0:200}"
+  return 0
+}
+
+ext6_sudo_default_bad() {
+  local low="${1,,}"
+  low="${low#"${low%%[![:space:]]*}"}"
+  [[ "$low" == defaults* ]] || return 1
+  [[ "$low" =~ (!tty_tickets|timestamp_type[[:space:]]*=[[:space:]]*\"?(global|ppid)|lecture[[:space:]]*=[[:space:]]*\"?never|!lecture|!requiretty|!log_|!mail_|!pam_session|!always_set_home|closefrom_override|!closefrom) ]]
+}
+
+ext6_sudo_defaults() {
+  local f="$1" prev
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  prev=$(cat "$f")
+  ext_comment_lines "$f" "sudo6" ext6_sudo_default_bad || return 0
+  visudo -cf "$f" >/dev/null 2>&1 && return 0
+  printf '%s\n' "$prev" > "$f"
+  ext_fail "sudo6" "visudo rejected the change to $f; restored"
+}
+
+# --- CPX6-1: programs behind /etc/alternatives, sudo plugins, binfmt handlers --------------------------------
+ext6_sudoconf_bad() {
+  local kw a b p
+  read -r kw a b _ <<< "$1"
+  case "$kw" in
+    Plugin) p="$b" ;;
+    Path) p="$b" ;;
+    Set) [ "$a" = "disable_coredump" ] && [ "$b" = "false" ]; return $? ;;
+    *) return 1 ;;
+  esac
+  [ -n "$p" ] || return 1
+  if [[ "$p" != /* ]]; then
+    for a in /usr/libexec/sudo /usr/lib/sudo; do [ -f "$a/$p" ] && { p="$a/$p"; break; }; done
+    [[ "$p" == /* ]] || return 1
+  fi
+  [ -e "$p" ] || return 1
+  ! ext_pkg_owned "$p" && ! ext_pkg_owned "$(readlink -f -- "$p" 2>/dev/null)"
+}
+
+ext6_swapped_programs() {
+  echo -e "\n${CPX_CYAN}--- CPX6: swapped programs, sudo plugins, file-type handlers ---${N}"
+  local f n t r prev
+  for f in /etc/alternatives/*; do
+    [ -L "$f" ] || continue
+    n="${f##*/}"
+    t=$(readlink -- "$f" 2>/dev/null)
+    r=$(readlink -f -- "$f" 2>/dev/null)
+    case "$t|$r" in
+      /tmp/*|/var/tmp/*|/dev/shm/*|/home/*|/root/*|/run/user/*|*'|/tmp/'*|*'|/var/tmp/'*|*'|/dev/shm/'*|*'|/home/'*|*'|/root/'*|*'|/run/user/'*) ;;
+      *) [ -f "$r" ] && ! ext_pkg_owned "$r" && ext_file_has_backdoor "$r" || continue ;;
+    esac
+    ext_tool_required "$t" && continue
+    if ext_may_destroy; then
+      update-alternatives --remove "$n" "$t" >/dev/null 2>&1
+      update-alternatives --auto "$n" >/dev/null 2>&1
+      if [ "$(readlink -- "$f" 2>/dev/null)" != "$t" ]; then
+        ext_change "integrity6" "$n" "program link reset" "it pointed to $t"
+        [ -f "$r" ] && ext_file_has_backdoor "$r" && ext_quarantine "$r" "program that replaced '$n'"
+        continue
+      fi
+    fi
+    ext_todo "integrity6" "The command '$n' runs $t - choose the right program: sudo update-alternatives --config $n"
+  done
+  f=/etc/sudo.conf
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    prev=$(cat "$f")
+    if ext_comment_lines "$f" "sudo6" ext6_sudoconf_bad && ! sudo -V >/dev/null 2>&1; then
+      printf '%s\n' "$prev" > "$f"
+      ext_fail "sudo6" "sudo did not start with the changed $f; restored"
+    fi
+    ext_tighten 644 "$f" root:root
+  fi
+  t=0
+  for f in /etc/binfmt.d/*.conf /usr/local/lib/binfmt.d/*.conf /run/binfmt.d/*.conf; do
+    [ -f "$f" ] && ! ext_pkg_owned "$f" || continue
+    ext_tool_required "${f##*/}" && continue
+    if ext_may_destroy; then ext_quarantine "$f" "rule that starts a program for a file type (from no package)" && t=1
+    else ext_todo "persistence6" "Rule that starts a program for a file type: $f"; fi
+  done
+  [ "$t" -eq 1 ] && systemctl restart systemd-binfmt.service >/dev/null 2>&1
+  return 0
+}
+
+# --- CPX6-2: who may use the screen; accounts hidden from the login screen ------------------------------------
+ext6_xhost_bad() {
+  local low="${1,,}"
+  low="${low#"${low%%[![:space:]]*}"}"
+  case "$low" in ""|"#"*) return 1 ;; esac
+  [[ "$low" =~ (^|[^a-z0-9_])xhost[[:space:]]+[+] ]] && [[ ! "$low" =~ xhost[[:space:]]+[+]?si:localuser: ]]
+}
+
+ext6_dm_tcp_bad() {
+  local low="${1,,}"
+  low="${low//[[:space:]]/}"
+  case "$low" in
+    "#"*) return 1 ;;
+    xserver-allow-tcp=true|disallowtcp=false|xserver-command=*-listentcp*) return 0 ;;
+  esac
+  [[ "${1,,}" =~ ^[[:space:]]*xserver-command[[:space:]]*=.*[[:space:]]-ac([[:space:]]|$) ]]
+}
+
+ext6_screen_access() {
+  echo -e "\n${CPX_CYAN}--- CPX6: screen access and hidden accounts ---${N}"
+  local f h u uid sh line
+  for f in /etc/X[0-9]*.hosts; do
+    [ -f "$f" ] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$f" || continue
+    if ext_may_destroy; then ext_quarantine "$f" "lets other computers use this screen"; else ext_todo "display6" "$f lets other computers use this screen"; fi
+  done
+  for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf /usr/share/lightdm/lightdm.conf.d/*.conf /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
+    [ -f "$f" ] && ext_comment_lines "$f" "display6" ext6_dm_tcp_bad
+  done
+  for f in /etc/X11/Xsession /etc/X11/Xsession.d/* /etc/X11/xinit/xinitrc /etc/X11/xinit/xinitrc.d/* /etc/profile /etc/profile.d/*.sh /etc/bash.bashrc; do
+    ext_shell_comment "$f" "display6" ext6_xhost_bad
+  done
+  while IFS= read -r h <&4; do
+    for f in "$h/.xprofile" "$h/.xsessionrc" "$h/.xsession" "$h/.xinitrc" "$h/.profile" "$h/.bashrc" "$h/.bash_profile"; do
+      ext_shell_comment "$f" "display6" ext6_xhost_bad
+    done
+    for f in "$h"/.config/autostart/*.desktop; do
+      [ -f "$f" ] || continue
+      line=$(grep -m 1 '^[[:space:]]*Exec=' "$f" 2>/dev/null)
+      ext6_xhost_bad "${line#*=}" && ext_may_destroy && ext_quarantine "$f" "opens the screen to every user at login"
+    done
+  done 4< <(ext_homes)
+  if ext_may_destroy && [ -n "${SUDO_USER:-}" ] && command -v xhost >/dev/null 2>&1; then
+    timeout 5 runuser -u "$SUDO_USER" -- env DISPLAY="${DISPLAY:-:0}" xhost - >/dev/null 2>&1 || true
+  fi
+  for f in /var/lib/AccountsService/users/*; do
+    [ -f "$f" ] || continue
+    u="${f##*/}"
+    IFS=: read -r _ _ uid _ _ _ sh <<< "$(getent passwd "$u" 2>/dev/null)"
+    [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && ext_is_login_shell "$sh" || continue
+    grep -Eiq '^[[:space:]]*SystemAccount[[:space:]]*=[[:space:]]*true' "$f" || continue
+    ext_ini_set "$f" User SystemAccount false display6
+    ext_is_authorized "$u" || ext_todo "accounts6" "The account '$u' was hidden from the login screen - check that the README allows it"
+  done
+  return 0
+}
+
+# --- CPX6-3: servers that are hardly ever part of a README ----------------------------------------------------
+# words the README may use | ports | units | packages to remove
+CPX6_SERVERS='irc ircd|6660 6667 6697|unrealircd.service inspircd.service ngircd.service ircd-hybrid.service charybdis.service solanum.service znc.service|unrealircd inspircd ngircd ircd-hybrid ircd-irc2 charybdis solanum znc
+jabber xmpp prosody ejabberd|5222 5269|prosody.service ejabberd.service|prosody ejabberd
+icecast shoutcast streaming|8000|icecast2.service|icecast2
+music mpd|6600|mpd.service mpd.socket shairport-sync.service|mpd shairport-sync
+mumble murmur|64738|mumble-server.service|mumble-server
+teamspeak ts3|9987 30033|teamspeak.service teamspeak3.service ts3server.service|
+minecraft bedrock paper spigot|25565 19132|minecraft.service minecraft-server.service minecraftd.service spigot.service paper.service bedrock.service|minecraft-server
+gameserver factorio valheim terraria csgo steamcmd|27015 7777 34197|factorio.service valheim.service terraria.service csgo.service gameserver.service|steamcmd bzflag-server freeciv-server minetest-server xonotic-server openarena-server assaultcube-server wesnoth-server
+asterisk voip sip freeswitch kamailio|5060 5061|asterisk.service freeswitch.service kamailio.service|asterisk
+distcc|3632|distcc.service distccd.service|distcc
+netdata|19999|netdata.service|netdata
+ntop|3000|ntopng.service ntop.service|ntopng ntop
+mqtt mosquitto|1883 8883|mosquitto.service|mosquitto
+dlna minidlna media|8200|minidlna.service gerbera.service|minidlna gerbera
+radius|1812 1813|freeradius.service|
+turn stun coturn|3478 5349|coturn.service|coturn
+git-daemon gitdaemon|9418|git-daemon.service|git-daemon-run git-daemon-sysvinit
+rwho rusers|513|rwhod.service rusersd.service rstatd.service|rwhod rwho rusersd rstatd
+rinetd redir|0|rinetd.service redir.service sslh.service|rinetd redir
+webcam motion camera|8081|motion.service zoneminder.service|motion
+iscsi tgt|3260|tgt.service iscsitarget.service|tgt
+autofs automount|0|autofs.service|autofs
+scanner sane|6566|saned.socket saned.service|
+x2go|0|x2goserver.service x2gocleansessions.service|
+jupyter notebook code-server|8888 8080|jupyter.service jupyterhub.service jupyter-notebook.service jupyter-lab.service code-server.service|
+haproxy balancer varnish|0|haproxy.service varnish.service|
+nagios nrpe zabbix munin monitoring|5666 10050 4949|nagios-nrpe-server.service nrpe.service zabbix-agent.service zabbix-agent2.service munin-node.service|
+couchdb neo4j etcd consul vault|5984 7474 2379 8500 8200|couchdb.service neo4j.service etcd.service consul.service vault.service nomad.service|
+gopher finger daytime|70 79 13|pygopherd.service gophernicus.socket|pygopherd gophernicus
+tinc softether|655|tinc.service softether-vpnserver.service|tinc'
+
+ext6_rare_servers() {
+  echo -e "\n${CPX_CYAN}--- CPX6: chat, media, game, VoIP and monitoring servers ---${N}"
+  local words ports units pkgs p keep
+  local -A inst=()
+  while IFS= read -r p <&3; do [ -n "$p" ] && inst[$p]=1; done 3< <(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}')
+  while IFS='|' read -r words ports units pkgs <&5; do
+    [ -n "$words" ] || continue
+    # shellcheck disable=SC2086
+    ext6_wanted $words && continue
+    keep="no"
+    for p in $ports; do { ext_port_readme_allowed "$p" tcp || ext_port_readme_allowed "$p" udp; } && keep="yes"; done
+    case "$words" in haproxy*|jupyter*) [ "${REQ_WEB:-no}" = "yes" ] && keep="yes" ;; tinc*|turn*) [ "${REQ_VPN:-no}" = "yes" ] && keep="yes" ;; esac
+    if [ "$keep" = "yes" ]; then ext_note "services6" "Kept because the README opens its port: $words"; continue; fi
+    for p in $units; do ext_svc_off "$p" "server the README does not mention (${words%% *})"; done
+    for p in $pkgs; do
+      [ -n "${inst[$p]+x}" ] || continue
+      if ext_may_destroy; then ext_purge_pkg "$p"; else ext_todo "packages6" "Server software the README does not mention: $p"; fi
+    done
+  done 5<<< "$CPX6_SERVERS"
+  return 0
+}
+
+# --- CPX6-4: settings of web applications ----------------------------------------------------------------------
+ext6_web_apps() {
+  local f d
+  local -a roots=()
+  mapfile -t roots < <(ext_webroots)
+  [ -d /etc/phpmyadmin ] && roots+=(/etc/phpmyadmin)
+  [ "${#roots[@]}" -gt 0 ] || return 0
+  echo -e "\n${CPX_CYAN}--- CPX6: phpMyAdmin, Joomla, Drupal, Nextcloud, Laravel ---${N}"
+  while IFS= read -r -d '' f <&3; do
+    d="${f%/*}"
+    case "${f##*/}" in
+      config.inc.php)
+        grep -q "cfg\[" "$f" || continue
+        ext6_sed "$f" "web6" "phpMyAdmin refuses empty passwords" ext6_php_ok "s/^([^#]*\[['\"]AllowNoPassword['\"]\][[:space:]]*=[[:space:]]*)(true|TRUE|1)/\1false/"
+        ext6_sed "$f" "web6" "phpMyAdmin asks for a login" ext6_php_ok "s/^([^#]*\[['\"]auth_type['\"]\][[:space:]]*=[[:space:]]*)['\"]config['\"]/\1'cookie'/"
+        ext6_web_conf "$f"
+        [ -d "$d/setup" ] && ! ext_pkg_owned "$d/setup" && ext_may_destroy && ext_quarantine "$d/setup" "phpMyAdmin setup pages" ;;
+      configuration.php)
+        grep -q 'class JConfig' "$f" || continue
+        ext6_sed "$f" "web6" "Joomla debug output off" ext6_php_ok -e "s/^([[:space:]]*(public|var)[[:space:]]+[$]debug[[:space:]]*=[[:space:]]*)['\"]?(1|true)['\"]?;/\1'0';/" \
+          -e "s/^([[:space:]]*(public|var)[[:space:]]+[$]error_reporting[[:space:]]*=[[:space:]]*)['\"](maximum|development|simple|-1)['\"];/\1'none';/"
+        ext6_web_conf "$f"
+        [ -d "$d/installation" ] && ext_may_destroy && ext_quarantine "$d/installation" "leftover Joomla installer (anyone could set the site up again)" ;;
+      settings.php)
+        case "$f" in */sites/*) ;; *) continue ;; esac
+        ext6_sed "$f" "web6" "Drupal update page needs an admin" ext6_php_ok "s/^([^#*]*update_free_access['\"]?[]]?[[:space:]]*=[[:space:]]*)(TRUE|true)/\1FALSE/"
+        ext6_web_conf "$f" ;;
+      config.php)
+        grep -q '[$]CONFIG' "$f" || continue
+        ext6_sed "$f" "web6" "Nextcloud/ownCloud debug mode off" ext6_php_ok "s/^([[:space:]]*['\"]debug['\"][[:space:]]*=>[[:space:]]*)true/\1false/"
+        ext6_web_conf "$f" ;;
+      .env)
+        ext6_sed "$f" "web6" "application debug mode off" "" "s/^([[:space:]]*APP_DEBUG[[:space:]]*=[[:space:]]*)(true|1|TRUE|True)[[:space:]]*$/\1false/"
+        ext6_web_conf "$f" ;;
+    esac
+  done 3< <(find -H "${roots[@]}" -xdev -maxdepth 7 -type f \( -name config.inc.php -o -name configuration.php -o -name settings.php -o -name config.php -o -name .env \) -print0 2>/dev/null)
+  return 0
+}
+
+# --- CPX6-5: containers with full control over the computer ----------------------------------------------------
+ext6_containers() {
+  command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null || return 0
+  echo -e "\n${CPX_CYAN}--- CPX6: containers with full control over the computer ---${N}"
+  local id name priv pid binds why
+  while IFS='|' read -r id name priv pid binds <&3; do
+    [ -n "$id" ] || continue
+    why=""
+    [ "$priv" = "true" ] && why="runs privileged"
+    [ "$pid" = "host" ] && why="${why:+$why, }sees all processes of the computer"
+    case " $binds " in *[[:space:][]/:*|*"/var/run/docker.sock"*|*"/run/docker.sock"*|*[[:space:][]/etc:*|*[[:space:][]/root:*) why="${why:+$why, }can write to the computer's own files" ;; esac
+    [ -n "$why" ] || continue
+    if ext_may_destroy && ! ext6_wanted docker container "${name#/}"; then
+      docker update --restart=no "$id" >/dev/null 2>&1
+      docker stop -t 5 "$id" >/dev/null 2>&1 && { ext_change "docker6" "container ${name#/}" "stopped" "$why"; continue; }
+    fi
+    ext_todo "docker6" "Container '${name#/}' $why - remove it unless the README needs it: sudo docker rm -f ${name#/}"
+  done 3< <(timeout 20 docker ps -q 2>/dev/null | xargs -r timeout 30 docker inspect -f '{{.Id}}|{{.Name}}|{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{.HostConfig.Binds}}' 2>/dev/null)
+  return 0
+}
+
+# --- CPX6-6: small settings -------------------------------------------------------------------------------------
+ext6_chrony_bad() {
+  local kw
+  read -r kw _ <<< "${1,,}"
+  case "$kw" in allow|cmdallow|bindcmdaddress) return 0 ;; esac
+  return 1
+}
+
+ext6_small_settings() {
+  echo -e "\n${CPX_CYAN}--- CPX6: APT signatures, SSH key exchange groups, time server, PHP-FPM ---${N}"
+  local f tmp svc ch
+  f=/etc/apt/apt.conf.d/zz-cpx-secure
+  if [ -d /etc/apt/apt.conf.d ] && [ ! -f "$f" ]; then
+    {
+      echo '// CyberPatriot: only signed package lists and packages'
+      echo 'APT::Get::AllowUnauthenticated "false";'
+      echo 'Acquire::AllowInsecureRepositories "false";'
+      echo 'Acquire::AllowWeakRepositories "false";'
+      echo 'Acquire::AllowDowngradeToInsecureRepositories "false";'
+    } > "$f"
+    chmod 644 "$f"
+    if command -v apt-config >/dev/null 2>&1 && ! apt-config dump >/dev/null 2>&1; then rm -f "$f"; ext_fail "apt6" "APT rejected $f; removed"
+    else ext_change "apt6" "$f" "created" "unsigned package sources are refused"; fi
+  fi
+  f=/etc/ssh/moduli
+  if [ -f "$f" ] && awk '$5 ~ /^[0-9]+$/ && $5 < 3071 { bad = 1 } $5 ~ /^[0-9]+$/ && $5 >= 3071 { good = 1 } END { exit !(bad && good) }' "$f"; then
+    tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null)
+    if [ -n "$tmp" ] && awk '$5 !~ /^[0-9]+$/ || $5 >= 3071' "$f" > "$tmp" && [ -s "$tmp" ]; then
+      ext_backup "$f"
+      cat "$tmp" > "$f"
+      ext_change "ssh6" "$f" "removed short key-exchange groups" "shorter than 3072 bits"
+    fi
+    rm -f "$tmp"
+  fi
+  if ! ext6_wanted ntp chrony timeserver && ! ext_port_readme_allowed 123 udp; then
+    for f in /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf; do
+      [ -f "$f" ] && ext_comment_lines "$f" "ntp6" ext6_chrony_bad && systemctl try-restart chrony >/dev/null 2>&1
+    done
+  fi
+  for f in /etc/php/*/fpm/pool.d/*.conf; do
+    [ -f "$f" ] || continue
+    ch=0
+    ext6_sed "$f" "php6" "PHP no longer runs as root" "" 's/^([[:space:]]*(user|group)[[:space:]]*=[[:space:]]*)root[[:space:]]*$/\1www-data/' && ch=1
+    ext6_sed "$f" "php6" "PHP-FPM listens on this computer only" "" 's/^([[:space:]]*listen[[:space:]]*=[[:space:]]*)((0[.]0[.]0[.]0|[*]|[[]::[]]):)?([0-9]+)[[:space:]]*$/\1127.0.0.1:\4/' && ch=1
+    ext6_sed "$f" "php6" "only .php files run as PHP" "" 's/^([[:space:]]*security[.]limit_extensions[[:space:]]*=).*$/\1 .php .phar/' && ch=1
+    [ "$ch" -eq 1 ] || continue
+    svc="php$(printf '%s' "$f" | cut -d/ -f4)-fpm"
+    systemctl is-active --quiet "$svc" 2>/dev/null || continue
+    if ! systemctl restart "$svc" >/dev/null 2>&1; then
+      ext_restore "$f"
+      systemctl restart "$svc" >/dev/null 2>&1
+      ext_fail "php6" "$svc did not start with the changed $f; restored"
+    fi
+  done
+  return 0
+}
+
+sec_ext6_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  [ "${CPX_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${Y}=== Extension Pack v6 (CPX6): more servers, screen access, swapped programs, web apps ===${N}"
+  for step in ext6_swapped_programs ext6_screen_access ext6_rare_servers ext6_web_apps ext6_containers ext6_small_settings; do
+    "$step" || ext_fail "$step" "CPX6 step reported an error"
+  done
+  CPX6_RAN="yes"
+  log "[CPX6] finished (totals: $CPX_CHANGES changes, $CPX_TODOS to check, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext6_health() {
+  local out="" u last maxd today f p="$CPX_HC_PASS" q="$CPX_HC_FAIL"
+  [ "${CPX6_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== Extension Pack v6 (CPX6) read-back verification ===${N}"
+  today=$(( $(date +%s) / 86400 ))
+  while IFS=: read -r u _ last _ maxd _ <&3; do
+    [[ "$last" =~ ^[0-9]+$ ]] && [[ "$maxd" =~ ^[0-9]+$ ]] && [ "$last" -gt 0 ] || continue
+    [ $((last + maxd)) -lt "$today" ] && ext_is_authorized "$u" && out="$out $u"
+  done 3< <(getent shadow 2>/dev/null)
+  if [ -z "$out" ]; then ext_hc "No README account has an expired password" PASS; else ext_hc "No README account has an expired password" FAIL "$out"; fi
+  if command -v apt-config >/dev/null 2>&1; then
+    out=$(apt-config dump 2>/dev/null | grep -Ei '(AllowUnauthenticated|AllowInsecureRepositories|AllowDowngradeToInsecureRepositories|AllowWeakRepositories)[[:space:]]+"(true|1|yes)"' | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "APT accepts signed packages only" PASS; else ext_hc "APT accepts signed packages only" FAIL "$out"; fi
+  fi
+  out=""
+  for f in /etc/alternatives/*; do
+    case "$(readlink -f -- "$f" 2>/dev/null)" in /tmp/*|/var/tmp/*|/dev/shm/*|/home/*|/root/*) out="$out ${f##*/}" ;; esac
+  done
+  if [ -z "$out" ]; then ext_hc "No system command points into a temporary or home folder" PASS; else ext_hc "No system command points into a temporary or home folder" FAIL "$out"; fi
+  out=$(grep -lsEi '^[[:space:]]*(xserver-allow-tcp[[:space:]]*=[[:space:]]*true|DisallowTCP[[:space:]]*=[[:space:]]*false)' /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf /etc/gdm3/*.conf 2>/dev/null | tr '\n' ' ')
+  if [ -z "$out" ]; then ext_hc "The screen accepts no network connections" PASS; else ext_hc "The screen accepts no network connections" FAIL "$out"; fi
+  if command -v rsyslogd >/dev/null 2>&1 && [ -f /etc/rsyslog.conf ]; then
+    if rsyslogd -N1 >/dev/null 2>&1; then ext_hc "rsyslog settings are valid" PASS; else ext_hc "rsyslog settings are valid" FAIL "run rsyslogd -N1"; fi
+  fi
+  if command -v apache2ctl >/dev/null 2>&1 && [ -f /etc/apache2/apache2.conf ]; then
+    if apache2ctl configtest >/dev/null 2>&1; then ext_hc "Apache settings are valid" PASS; else ext_hc "Apache settings are valid" FAIL "run apache2ctl configtest"; fi
+  fi
+  if command -v nginx >/dev/null 2>&1 && [ -f /etc/nginx/nginx.conf ]; then
+    if nginx -t >/dev/null 2>&1; then ext_hc "Nginx settings are valid" PASS; else ext_hc "Nginx settings are valid" FAIL "run nginx -t"; fi
+  fi
+  echo "  CPX6 Verification: $((CPX_HC_PASS - p)) passed, $((CPX_HC_FAIL - q)) failed"
+  [ -s "$CPX_NOTES" ] && echo "  Other things worth knowing: $CPX_NOTES"
+  log "[CPX6] verification: $((CPX_HC_PASS - p)) passed, $((CPX_HC_FAIL - q)) failed"
+  return 0
+}
 # ===================== END OF EXTENSION PACK (CPX) =====================
+
+# ===================== EXTENSION PACK V2 (CPX2) - ADDITIVE DEEP HARDENING =====================
+# Strictly additive companion to CPX: fills remaining CIS L1/L2, STIG, persistence, stealth,
+# mount, MAC, service, browser, and OS-specific gaps without altering existing CPX/core code.
+# Reuses CPX helpers, ledger ($CPX_LEDGER), checklist ($CPX_CHECKLIST), backup/quarantine dir.
+# =============================================================================================
+
+CPX2_RAN="no"
+
+ext2_is_bad_shell_or_tunnel() {
+  local s="${1,,}"
+  local re_tun='(^|[^[:alnum:]_.-])(chisel|ngrok|frpc|frps|cloudflared|ligolo|ligolo-ng|bore|tmate|autossh|iodine|dnscat2?|ptunnel|httptunnel|hans|stunnel4?|tailscaled|zerotier-one|pwncat|ncat|netcat|socat|meterpreter|sliver|cobaltstrike)([[:space:];&|)]|$)'
+  local re_sshtun='ssh[[:space:]].*(-[rld][[:space:]]*[0-9]+:|proxycommand|dynamicforward)'
+  local re_env='(perl5opt|perl5lib|rubyopt|node_options|pythonpath|prompt_command|bash_env|ld_preload|ld_audit)[[:space:]]*='
+  local re_hist='(histfile[[:space:]]*=[[:space:]]*/dev/null|histsize[[:space:]]*=[[:space:]]*0|histfilesize[[:space:]]*=[[:space:]]*0|unset[[:space:]]+histfile)'
+  [[ "$s" =~ $re_tun ]] && return 0
+  [[ "$s" =~ $re_sshtun ]] && return 0
+  [[ "$s" =~ $re_env ]] && [[ "$s" =~ (/tmp|/var/tmp|/dev/shm|/home/|/root/|curl|wget|base64|python|perl|ruby|node|sh) ]] && return 0
+  [[ "$s" =~ $re_hist ]] && return 0
+  return 1
+}
+
+ext2_line_has_stealth() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in ""|"#"*|": # CPX-disabled"*|";"*|"//"*) return 1 ;; esac
+  ext_line_is_malicious "$lc" && return 0
+  ext2_is_bad_shell_or_tunnel "$lc" && return 0
+  [[ "${lc,,}" =~ (setsid|nohup)[[:space:]].*(/tmp/|/var/tmp/|/dev/shm/|/home/.*[.]sh|curl|wget|openssl[[:space:]]+s_client) ]] && return 0
+  [[ "${lc,,}" =~ openssl[[:space:]]+s_client[[:space:]].*-connect ]] && return 0
+  [[ "${lc,,}" =~ (awk|lua[0-9.]*|node)[[:space:]].*(/inet/tcp|socket|child_process|os[.]execute) ]] && return 0
+  return 1
+}
+
+ext2_file_has_stealth() {
+  local f="$1" sz content
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  sz=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+  [ "${sz:-0}" -gt 0 ] 2>/dev/null && [ "$sz" -le 524288 ] || return 1
+  grep -Iq . -- "$f" 2>/dev/null || return 1
+  ext_file_has_backdoor "$f" && return 0
+  content=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*: # CPX-disabled' -- "$f" 2>/dev/null | tr 'A-Z' 'a-z')
+  [ -n "$content" ] || return 1
+  ext2_is_bad_shell_or_tunnel "$content" && return 0
+  [[ "$content" =~ openssl[[:space:]]+s_client[[:space:]].*-connect ]] && return 0
+  [[ "$content" =~ (awk|lua[0-9.]*|node)[[:space:]].*(/inet/tcp|child_process|os[.]execute) ]] && return 0
+  return 1
+}
+
+ext2_nis_compat_line() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in
+    +:*|-:*|+|-) return 0 ;;
+  esac
+  return 1
+}
+
+ext2_access_conf_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in ""|"#"*) return 1 ;; esac
+  [[ "$lc" =~ ^\+[[:space:]]*:[[:space:]]*ALL[[:space:]]*:[[:space:]]*ALL ]] && return 0
+  return 1
+}
+
+ext2_group_conf_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in ""|"#"*) return 1 ;; esac
+  [[ "${lc,,}" =~ (;|^|[[:space:],])(root|sudo|admin|wheel|shadow|disk|kmem|docker|lxd)([[:space:],]|$) ]] && return 0
+  return 1
+}
+
+ext2_securetty_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in pts/*) return 0 ;; esac
+  return 1
+}
+
+ext2_authkey_bad() {
+  local lc="${1,,}"
+  [[ "$lc" =~ ^[[:space:]]*# ]] && return 1
+  [[ "$lc" =~ command=\"[^\"]*(/tmp/|/var/tmp/|/dev/shm/|(^|[^a-z0-9_])(nc|ncat|netcat|socat|bash|sh|dash|python[0-9.]*|perl|curl|wget|base64)([^a-z0-9_]|$)) ]] && return 0
+  [[ "$lc" =~ (^|[[:space:],])(cert-authority|environment=|tunnel=) ]] && return 0
+  return 1
+}
+
+ext2_git_line_bad() {
+  local lc="${1,,}"
+  [[ "$lc" =~ ^[[:space:]]*(hookspath|sshcommand|pager|editor|fsmonitor|helper)[[:space:]]*= ]] || return 1
+  ext2_line_has_stealth "$1" && return 0
+  [[ "$lc" =~ hookspath[[:space:]]*=[[:space:]]*(/tmp|/var/tmp|/dev/shm|/home/) ]] && return 0
+  return 1
+}
+
+# ---------------------------------------------------------------------
+# CPX2-1: Deep accounts, NSS, privileged groups, login.defs, PAM extras
+# ---------------------------------------------------------------------
+ext2_accounts_pam_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX2: deep accounts, NSS, extra groups, login.defs, PAM ---${N}"
+  local f g m members u h uid gid home sh tmp want_grp
+
+  # Remove legacy NIS '+' / '-' compat entries from account databases.
+  for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ext_filter_lines "$f" "accounts2" ext2_nis_compat_line || true
+  done
+
+  # Verify root account sanity (UID 0, GID 0, home /root).
+  if getent passwd root >/dev/null 2>&1; then
+    IFS=: read -r _ _ uid gid _ home sh <<< "$(getent passwd root)"
+    if [ "$gid" != "0" ] || [ "$home" != "/root" ]; then
+      ext_todo "accounts2" "root account has unusual gid=$gid or home=$home - verify /etc/passwd"
+    fi
+  fi
+
+  # Harden /etc/nsswitch.conf against NIS/NIS+/compat (and LDAP/winbind unless required).
+  f=/etc/nsswitch.conf
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+    if [ -n "$tmp" ]; then
+      awk -v ldap="${REQ_LDAP:-no}" -v samba="${REQ_SAMBA:-no}" '
+        /^[ \t]*#/ || /^[ \t]*$/ { print; next }
+        {
+          out = $1
+          for (i = 2; i <= NF; i++) {
+            t = $i; lt = tolower(t)
+            if (lt == "nis" || lt == "nisplus" || lt == "yp") continue
+            if (lt == "compat") t = "files"
+            if (ldap != "yes" && lt == "ldap") continue
+            if (samba != "yes" && lt == "winbind") continue
+            out = out " " t
+          }
+          print out
+        }' "$f" > "$tmp"
+      if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+        ext_backup "$f"
+        cat "$tmp" > "$f"
+        chmod 644 "$f" 2>/dev/null
+        ext_change "accounts2" "$f" "removed legacy NIS/compat/unused directory lookups" "nsswitch.conf hardened"
+      fi
+      rm -f "$tmp"
+    fi
+  fi
+
+  # Extra sensitive / snooping groups not pruned by CPX1.
+  for g in operator wireshark tcpdump systemd-journal sambashare vboxusers dialout netdev crontab; do
+    members=$(getent group "$g" 2>/dev/null | cut -d: -f4)
+    [ -n "$members" ] || continue
+    for m in ${members//,/ }; do
+      [ -n "$m" ] || continue
+      ext_is_admin "$m" && continue
+      ext_group_spec_allows "$m" "$g" && continue
+      ext_is_system_account "$m" && continue
+      if [ "$g" = "sambashare" ] && [ "${REQ_SAMBA:-no}" = "yes" ] && ext_is_authorized "$m"; then continue; fi
+      if gpasswd -d "$m" "$g" >/dev/null 2>&1; then
+        ext_change "groups2" "$m" "removed from sensitive group $g"
+      fi
+    done
+  done
+
+  # Password hash audit beyond MD5/DES ($5$ SHA-256) + pwck/grpck.
+  if [ -r /etc/shadow ]; then
+    while IFS=: read -r u h _ <&3; do
+      [ -n "$u" ] || continue
+      case "$h" in
+        '$5$'*)
+          ext_is_authorized "$u" && ext_todo "accounts2" "Account '$u' uses SHA-256 (\$5\$) hash instead of SHA-512/yescrypt - reset password if possible" ;;
+      esac
+    done 3< /etc/shadow
+  fi
+  if command -v pwck >/dev/null 2>&1; then
+    tmp=$(pwck -r 2>/dev/null | grep -vE "does not exist$|no changes|^pwck:" | head -n 10 | tr '\n' ' ')
+    [ -n "$tmp" ] && ext_todo "accounts2" "pwck -r reported anomalies: ${tmp:0:220}"
+  fi
+  if command -v grpck >/dev/null 2>&1; then
+    tmp=$(grpck -r 2>/dev/null | grep -vE "no changes|^grpck:" | head -n 10 | tr '\n' ' ')
+    [ -n "$tmp" ] && ext_todo "accounts2" "grpck -r reported anomalies: ${tmp:0:220}"
+  fi
+
+  # Home directory ownership mismatch check (top-level only, never recursive destructive).
+  while IFS=: read -r u _ uid gid _ home _ <&3; do
+    [[ "$uid" =~ ^[0-9]+$ ]] || continue
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+    [[ "$home" =~ ^/home/[^/]+$ ]] && [ -d "$home" ] && [ ! -L "$home" ] || continue
+    ext_protected_path "$home" && continue
+    if [ "$(stat -c %u -- "$home" 2>/dev/null)" != "$uid" ]; then
+      if ext_may_destroy && [ "$(awk -F: -v h="$home" '$6 == h' /etc/passwd 2>/dev/null | wc -l)" -eq 1 ]; then
+        chown "$uid:$gid" -- "$home" 2>/dev/null && ext_change "accounts2" "$home" "restored owner to $u ($uid:$gid)"
+      else
+        ext_todo "accounts2" "Home directory $home is not owned by $u (uid $uid)"
+      fi
+    fi
+  done 3< /etc/passwd
+
+  # login.defs extras not enforced by CPX.
+  f=/etc/login.defs
+  if [ -f "$f" ]; then
+    ext_kv "$f" MD5_CRYPT_ENAB no " " accounts2 || true
+    ext_kv "$f" CHFN_RESTRICT rwh " " accounts2 || true
+    ext_kv "$f" TTYPERM 0600 " " accounts2 || true
+    ext_kv "$f" UMASK 027 " " accounts2 || true
+    ext_kv "$f" LOGIN_RETRIES 3 " " accounts2 || true
+    ext_kv "$f" LOGIN_TIMEOUT 60 " " accounts2 || true
+    ext_kv "$f" FAIL_DELAY 4 " " accounts2 || true
+    ext_kv "$f" LOG_UNKFAIL_ENAB yes " " accounts2 || true
+    ext_kv "$f" LOG_OK_LOGINS yes " " accounts2 || true
+    ext_kv "$f" FAILLOG_ENAB yes " " accounts2 || true
+    ext_kv "$f" USERGROUPS_ENAB yes " " accounts2 || true
+  fi
+
+  # /etc/adduser.conf: do not silently grant extra groups to newly created users.
+  if [ -f /etc/adduser.conf ]; then
+    ext_kv /etc/adduser.conf ADD_EXTRA_GROUPS 0 "=" accounts2 || true
+  fi
+
+  # /etc/security/faillock.conf extras (even_deny_root, audit, root_unlock_time).
+  f=/etc/security/faillock.conf
+  if [ -f "$f" ] && [ "${ENABLE_FAILLOCK:-yes}" != "no" ]; then
+    if ! grep -Eq '^[[:space:]]*even_deny_root([[:space:]]|$)' "$f"; then
+      ext_backup "$f"
+      ext_append_line "$f" "even_deny_root"
+      ext_change "pam2" "$f" "enabled even_deny_root" "root lockout protection"
+    fi
+    if ! grep -Eq '^[[:space:]]*audit([[:space:]]|$)' "$f"; then
+      ext_backup "$f"
+      ext_append_line "$f" "audit"
+      ext_change "pam2" "$f" "enabled audit" "log usernames on lockout failures"
+    fi
+    ext_kv "$f" root_unlock_time "${FAILLOCK_UNLOCK:-900}" " = " pam2 || true
+  fi
+
+  # Ensure pam_faillock.so reset line exists in common-account when faillock is in common-auth.
+  if [ -f /etc/pam.d/common-auth ] && [ -f /etc/pam.d/common-account ] && \
+     grep -Eq '^[[:space:]]*auth[[:space:]].*pam_faillock[.]so[[:space:]]+authfail' /etc/pam.d/common-auth && \
+     ! grep -Eq '^[[:space:]]*account[[:space:]].*pam_faillock[.]so' /etc/pam.d/common-account; then
+    ext_backup /etc/pam.d/common-account
+    ext_append_line /etc/pam.d/common-account "account required pam_faillock.so"
+    ext_change "pam2" "/etc/pam.d/common-account" "added pam_faillock.so" "resets failed-login counter on valid login"
+  fi
+
+  # /etc/security/pwquality.conf CIS baseline enforcement.
+  f=/etc/security/pwquality.conf
+  if [ -d /etc/security ]; then
+    [ -f "$f" ] || : > "$f"
+    ext_kv "$f" minlen "${MIN_LEN:-14}" " = " pam2 || true
+    ext_kv "$f" difok 3 " = " pam2 || true
+    ext_kv "$f" dcredit -1 " = " pam2 || true
+    ext_kv "$f" ucredit -1 " = " pam2 || true
+    ext_kv "$f" lcredit -1 " = " pam2 || true
+    ext_kv "$f" ocredit -1 " = " pam2 || true
+    ext_kv "$f" maxrepeat 3 " = " pam2 || true
+    ext_kv "$f" usercheck 1 " = " pam2 || true
+    ext_kv "$f" dictcheck 1 " = " pam2 || true
+    if ! grep -Eq '^[[:space:]]*enforce_for_root([[:space:]]|$)' "$f"; then
+      ext_backup "$f"
+      ext_append_line "$f" "enforce_for_root"
+      ext_change "pam2" "$f" "enabled enforce_for_root"
+    fi
+  fi
+
+  # Neutralize pam_env user_readenv=1 (allows user ~/.pam_environment LD_PRELOAD injection).
+  for f in /etc/pam.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in *.cpbak|*.bak|*.orig|*.dpkg-*|*.ucf-*|*~|*.cpx*|*.save) continue ;; esac
+    if grep -Eq '^[[:space:]]*[^#].*pam_env[.]so.*user_readenv=1' "$f"; then
+      ext_backup "$f"
+      sed -i -E 's/user_readenv=1/user_readenv=0/g' "$f"
+      ext_change "pam2" "$f" "user_readenv=1 -> 0" "blocks per-user pam_env injection"
+    fi
+  done
+
+  # Enforce pam_wheel.so on /etc/pam.d/su when an admin group actually has members.
+  f=/etc/pam.d/su
+  if [ -f "$f" ] && ! grep -Eq '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel[.]so' "$f"; then
+    want_grp=""
+    if getent group wheel >/dev/null 2>&1 && [ -n "$(getent group wheel | cut -d: -f4)" ]; then
+      want_grp="wheel"
+    elif getent group sudo >/dev/null 2>&1 && [ -n "$(getent group sudo | cut -d: -f4)" ]; then
+      want_grp="sudo"
+    fi
+    if [ -n "$want_grp" ]; then
+      ext_backup "$f"
+      ext_append_line "$f" "auth required pam_wheel.so use_uid group=$want_grp"
+      ext_change "pam2" "$f" "restricted su to group $want_grp" "pam_wheel.so use_uid"
+    fi
+  fi
+
+  # Clean dangerous /etc/security/{access.conf,group.conf} grants.
+  if [ -f /etc/security/access.conf ]; then
+    ext_comment_lines /etc/security/access.conf "pam2" ext2_access_conf_bad || true
+  fi
+  if [ -f /etc/security/group.conf ]; then
+    ext_comment_lines /etc/security/group.conf "pam2" ext2_group_conf_bad || true
+  fi
+
+  # Interactive non-login shells (/etc/bash.bashrc) umask & idle timeout.
+  f=/etc/bash.bashrc
+  if [ -f "$f" ] && ! grep -Eq '^[[:space:]]*umask[[:space:]]+0?27' "$f"; then
+    ext_backup "$f"
+    ext_append_line "$f" "umask 027"
+    ext_change "accounts2" "$f" "added umask 027" "non-login interactive bash default"
+  fi
+  if [ -f "$f" ] && ! grep -Eq 'TMOUT=[0-9]' "$f"; then
+    ext_backup "$f"
+    # Not readonly here: /etc/profile reads this file before /etc/profile.d, which sets it again.
+    ext_append_line "$f" '[ -n "${TMOUT:-}" ] || { TMOUT=900; export TMOUT; }'
+    ext_change "accounts2" "$f" "added TMOUT=900" "15-minute shell idle timeout"
+  fi
+
+  # /etc/securetty: drop pts/* entries if the file exists.
+  if [ -f /etc/securetty ]; then
+    ext_comment_lines /etc/securetty "accounts2" ext2_securetty_bad || true
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2-2: Deep SSH (authorized_keys options, Match blocks, modern crypto,
+#         ssh.socket, client config, banners)
+# ---------------------------------------------------------------------
+ext2_ssh_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX2: deep SSH, authorized_keys, banners ---${N}"
+  local f h ak tmp changed u prev banner_txt="Authorized uses only. All activity may be monitored and reported."
+
+  # Login warning banners (never leak OS version).
+  for f in /etc/issue /etc/issue.net; do
+    if [ ! -f "$f" ] || [ ! -s "$f" ] || grep -Eqi '(ubuntu|debian|linux mint|kernel|\\r|\\v|\\m|\\l)' "$f" 2>/dev/null; then
+      ext_backup "$f"
+      printf '%s\n' "$banner_txt" > "$f"
+      chmod 644 "$f" 2>/dev/null
+      ext_change "ssh2" "$f" "set clean authorized-use warning banner"
+    fi
+  done
+  if [ -f /etc/motd ] && [ ! -L /etc/motd ] && grep -Eqi '(ubuntu|debian|linux mint|kernel)' /etc/motd 2>/dev/null; then
+    ext_backup /etc/motd
+    printf '%s\n' "$banner_txt" > /etc/motd
+    chmod 644 /etc/motd 2>/dev/null
+    ext_change "ssh2" "/etc/motd" "replaced OS-leaking motd with authorized-use banner"
+  fi
+
+  # authorized_keys dangerous options & keys belonging to unauthorized accounts.
+  while IFS= read -r h <&4; do
+    u=$(awk -F: -v d="$h" '$6 == d {print $1; exit}' /etc/passwd 2>/dev/null)
+    for ak in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+      [ -f "$ak" ] && [ ! -L "$ak" ] || continue
+      if [ -n "$u" ] && ! ext_is_authorized "$u" && ext_may_destroy; then
+        ext_quarantine "$ak" "SSH authorized_keys for unauthorized account '$u'"
+        continue
+      fi
+      if grep -Eqi '^[[:space:]]*[^#].*(command=|environment=|permitopen=|tunnel=|cert-authority)' "$ak" 2>/dev/null; then
+        if ext_may_destroy && grep -Eqi '^[[:space:]]*[^#].*(command="[^"]*(/tmp/|/var/tmp/|/dev/shm/|nc|ncat|netcat|socat|bash|python|curl|wget|base64)|cert-authority|environment=|tunnel=)' "$ak" 2>/dev/null; then
+          ext_comment_lines "$ak" "ssh2" ext2_authkey_bad || true
+        else
+          ext_todo "ssh2" "$ak contains restricted/command/forwarding SSH key options - review manually"
+        fi
+      fi
+    done
+  done 4< <(ext_homes)
+
+  # Client SSH hardening (/etc/ssh/ssh_config.d/99-cpx2.conf).
+  if [ -d /etc/ssh ] && [ -d /etc/ssh/ssh_config.d ]; then
+    f=/etc/ssh/ssh_config.d/99-cpx2.conf
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX2SSHC'
+# CyberPatriot CPX2 SSH client hardening
+Host *
+    ForwardAgent no
+    ForwardX11 no
+    HostbasedAuthentication no
+    PermitLocalCommand no
+    HashKnownHosts yes
+    StrictHostKeyChecking ask
+CPX2SSHC
+      chmod 644 "$f" 2>/dev/null
+      ext_change "ssh2" "$f" "created hardened SSH client defaults"
+    fi
+  fi
+
+  command -v sshd >/dev/null 2>&1 && [ -f /etc/ssh/sshd_config ] || return 0
+
+  # Mask ssh.socket too when SSH is not required (Ubuntu 22.10+/24.04).
+  if [ "${SSH_REQUIRED:-no}" != "yes" ]; then
+    ext_svc_off ssh.socket "SSH socket activation not required by README" mask || true
+    ext_svc_off ssh.service "SSH server not required by README" || true
+    ext_svc_off sshd.service "SSH server not required by README" || true
+    return 0
+  fi
+
+  # Deep sshd_config extras + modern crypto (validated with sshd -t and rolled back on failure).
+  f=/etc/ssh/sshd_config
+  prev=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 0
+  cat "$f" > "$prev"
+  changed=0
+  ext_sshd_main_set "$f" \
+    "PermitUserRC no" \
+    "Compression no" \
+    "DebianBanner no" \
+    "AllowStreamLocalForwarding no" \
+    "Banner /etc/issue.net" \
+    "PrintLastLog yes" \
+    "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr" \
+    "MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256" \
+    "KexAlgorithms curve25519-sha256,curve25519-sha256@openssh.com,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256" && changed=1
+  if [ "$changed" -eq 1 ]; then
+    if sshd -t >/dev/null 2>&1; then
+      ext_change "ssh2" "$f" "applied deep SSH directives and modern crypto" "PermitUserRC, Compression, DebianBanner, Banner, Ciphers/MACs/Kex"
+      for u in ssh sshd; do
+        systemctl is-active --quiet "$u" 2>/dev/null && { systemctl reload "$u" >/dev/null 2>&1 || systemctl restart "$u" >/dev/null 2>&1; break; }
+      done
+    else
+      cat "$prev" > "$f"
+      if ext_sshd_main_set "$f" "PermitUserRC no" "Compression no" "AllowStreamLocalForwarding no" "Banner /etc/issue.net" "PrintLastLog yes" && sshd -t >/dev/null 2>&1; then
+        ext_change "ssh2" "$f" "applied deep SSH directives (crypto fallback kept defaults)"
+      else
+        cat "$prev" > "$f"
+        ext_fail "ssh2" "sshd -t rejected deep sshd_config settings; restored"
+      fi
+    fi
+  fi
+  rm -f "$prev"
+
+  # Audit Match blocks for overrides that weaken hardening.
+  if grep -Eiq '^[[:space:]]*Match[[:space:]]' "$f" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+    tmp=$(grep -RniE '^[[:space:]]*(PermitRootLogin[[:space:]]+yes|PermitEmptyPasswords[[:space:]]+yes|PasswordAuthentication[[:space:]]+yes|X11Forwarding[[:space:]]+yes|AllowTcpForwarding[[:space:]]+yes|ForceCommand[[:space:]]+)' "$f" /etc/ssh/sshd_config.d/*.conf 2>/dev/null | head -n 10 | tr '\n' ' ')
+    [ -n "$tmp" ] && ext_todo "ssh2" "Review Match/override directives in sshd_config(.d): ${tmp:0:260}"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2-3: Stealth persistence vectors missed by CPX4
+# ---------------------------------------------------------------------
+ext2_persistence_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX2: stealth persistence (D-Bus, Python, Git, linger, tmpfiles, hidden cron, tunnels, procs, APT) ---${N}"
+  local f d h b target p pp comm exe cmd envd line
+
+  # 1) Hidden dotfiles in /etc/cron.* (glob * misses .hidden!).
+  for d in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      b="${f##*/}"
+      case "$b" in .placeholder|.gitignore) continue ;; esac
+      ext_pkg_owned "$f" && continue
+      if ext_may_destroy; then ext_quarantine "$f" "hidden file inside $d"
+      else ext_todo "persistence2" "Hidden file inside $d: $f"; fi
+    done 3< <(find "$d" -maxdepth 1 -type f -name '.*' -print0 2>/dev/null)
+  done
+
+  # 2) SysVinit rc*.d S* symlinks pointing to unpackaged or malicious init scripts.
+  for f in /etc/rc[2-5].d/S*; do
+    [ -L "$f" ] || continue
+    target=$(readlink -f -- "$f" 2>/dev/null)
+    [ -f "$target" ] || continue
+    ext_pkg_owned "$target" && continue
+    ext_protected_path "$target" && continue
+    case "${target,,}" in *ccs*|*cyberpatriot*|*vmware*|*vbox*|*open-vm*|*parallels*) continue ;; esac
+    ext_tool_required "${target##*/}" && continue
+    if ext2_file_has_stealth "$target"; then
+      if ext_may_destroy; then
+        rm -f -- "$f" && ext_change "persistence2" "$f" "removed SysVinit boot symlink" "pointed to malicious $target"
+        ext_quarantine "$target" "malicious unpackaged init.d script"
+      else
+        ext_todo "persistence2" "Boot symlink $f -> malicious script $target"
+      fi
+    elif ext_may_destroy && ext_is_custom_prog "$target"; then
+      rm -f -- "$f" && ext_change "persistence2" "$f" "disabled unpackaged SysVinit boot symlink" "-> $target"
+    fi
+  done
+
+  # 3) Systemd user lingering (/var/lib/systemd/linger/*) for unauthorized or non-admin users.
+  if [ -d /var/lib/systemd/linger ]; then
+    for f in /var/lib/systemd/linger/*; do
+      [ -f "$f" ] || continue
+      b="${f##*/}"
+      if ! ext_is_authorized "$b" || { [ "${AGGRESSIVE_AUTO:-yes}" = "yes" ] && ! ext_tool_required "$b"; }; then
+        if ext_may_destroy; then ext_quarantine "$f" "systemd user lingering enabled for '$b' (background persistence without login)"
+        else ext_todo "persistence2" "systemd user lingering enabled for '$b': $f"; fi
+      fi
+    done
+  fi
+
+  # 4) Systemd .mount/.automount/.target units & /etc/tmpfiles.d & /etc/systemd/system-preset.
+  for f in /etc/systemd/system/*.mount /etc/systemd/system/*.automount /etc/systemd/system/*.target /etc/systemd/system-preset/*.preset /etc/tmpfiles.d/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ext_pkg_owned "$f" && continue
+    if grep -Eqi '(/etc/(passwd|shadow|gshadow|sudoers)|chmod|0?4755|/tmp/|/var/tmp/|/dev/shm/|curl|wget|nc |netcat|socat|ld[.]so[.]preload)' "$f" 2>/dev/null; then
+      if ext_may_destroy; then ext_quarantine "$f" "suspicious systemd/tmpfiles/preset file"
+      else ext_todo "persistence2" "Review suspicious systemd/tmpfiles file: $f"; fi
+    fi
+  done
+  for f in /etc/systemd/system/*.wants/*; do
+    [ -L "$f" ] || continue
+    target=$(readlink -f -- "$f" 2>/dev/null)
+    case "$target" in
+      /tmp/*|/var/tmp/*|/dev/shm/*|/home/*)
+        ext_may_destroy && rm -f -- "$f" && ext_change "persistence2" "$f" "removed systemd wants symlink to $target" ;;
+    esac
+  done
+
+  # 5) D-Bus system services & policies (unpackaged Exec= backdoors).
+  for d in /etc/dbus-1/system.d /usr/share/dbus-1/system-services /usr/share/dbus-1/services /usr/local/share/dbus-1/system-services; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      ext_pkg_owned "$f" && continue
+      if [[ "$f" == *.service ]]; then
+        line=$(grep -m 1 '^[[:space:]]*Exec=' "$f" 2>/dev/null)
+        if [ -n "$line" ] && { ext_cmd_is_malicious "${line#*=}" || ext2_line_has_stealth "$line" || ext_cmd_is_custom "${line#*=}"; }; then
+          if ext_may_destroy; then ext_quarantine "$f" "unpackaged suspicious D-Bus service (${line#*=})"
+          else ext_todo "persistence2" "Suspicious D-Bus service: $f (${line#*=})"; fi
+        fi
+      elif [[ "$f" == *.conf ]] && grep -Eqi 'send_destination="\*"|own="\*"' "$f" 2>/dev/null; then
+        ext_todo "persistence2" "Unpackaged D-Bus policy with wildcard grant: $f"
+      fi
+    done
+  done
+
+  # 6) Python startup hooks (.pth with import code, sitecustomize.py, usercustomize.py).
+  while IFS= read -r -d '' f <&3; do
+    ext_pkg_owned "$f" && continue
+    b="${f##*/}"
+    case "$b" in distutils-precedence.pth|*-nspkg.pth|setuptools.pth|easy-install.pth|_virtualenv.pth) ext2_file_has_stealth "$f" || continue ;; esac
+    if [[ "$b" == *.pth ]]; then
+      grep -Eqi '^[[:space:]]*import[[:space:]]' "$f" 2>/dev/null || continue
+    fi
+    if ext_may_destroy && { ext2_file_has_stealth "$f" || grep -Eqi '(os[.]system|subprocess|socket|urllib|base64|exec[(]|eval[(]|/tmp/|/var/tmp/|/dev/shm/)' "$f" 2>/dev/null; }; then
+      ext_quarantine "$f" "unpackaged Python startup code-execution hook"
+    else
+      ext_todo "persistence2" "Unpackaged Python startup hook: $f"
+    fi
+  done 3< <(find /usr/lib /usr/local/lib /home /root -xdev -maxdepth 7 -type f \( -name 'sitecustomize.py' -o -name 'usercustomize.py' -o -name '*.pth' \) -print0 2>/dev/null)
+
+  # 7) Git config hooksPath / sshCommand / credential.helper & extra dotfiles.
+  for f in /etc/gitconfig; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_comment_lines "$f" "persistence2" ext2_git_line_bad || true
+  done
+  while IFS= read -r h <&4; do
+    for f in "$h/.gitconfig" "$h/.config/git/config"; do
+      [ -f "$f" ] && [ ! -L "$f" ] && ext_comment_lines "$f" "persistence2" ext2_git_line_bad || true
+    done
+    for f in "$h/.cshrc" "$h/.tcshrc" "$h/.kshrc" "$h/.xsession" "$h/.xinitrc" "$h/.forward" "$h/.procmailrc" "$h/.vimrc" "$h/.exrc" "$h/.envrc"; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      if ext2_file_has_stealth "$f"; then
+        if ext_may_destroy && [[ "$f" == */.forward || "$f" == */.procmailrc || "$f" == */.envrc ]]; then
+          ext_quarantine "$f" "malicious dotfile hook"
+        elif [[ "$f" == */.vimrc || "$f" == */.exrc ]]; then
+          ext_todo "persistence2" "Review suspicious editor startup file: $f"
+        else
+          ext_comment_lines "$f" "persistence2" ext2_line_has_stealth || ext_todo "persistence2" "Review suspicious dotfile: $f"
+        fi
+      fi
+    done
+    for f in "$h"/.local/share/applications/*.desktop; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      line=$(grep -m 1 '^[[:space:]]*Exec=' "$f" 2>/dev/null)
+      [ -n "$line" ] || continue
+      if ext_cmd_is_malicious "${line#*=}" || ext2_line_has_stealth "$line"; then
+        if ext_may_destroy; then ext_quarantine "$f" "malicious user desktop shortcut (${line#*=})"
+        else ext_todo "persistence2" "Malicious desktop shortcut: $f"; fi
+      fi
+    done
+  done 4< <(ext_homes)
+
+  # 8) Extra env/shell hook scanning (PROMPT_COMMAND, HISTFILE=/dev/null, PERL5OPT, NODE_OPTIONS, etc.).
+  for f in /etc/profile /etc/bash.bashrc /etc/profile.d/*.sh /etc/environment /etc/environment.d/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ext_shell_comment "$f" "persistence2" ext2_line_has_stealth || true
+  done
+  ext_scan_script_dir "persistence2" /etc/X11/xinit/xinitrc.d /etc/resolvconf/update.d /etc/acpi/events || true
+
+  # 9) Reverse tunnels, covert VPNs, deleted temp binaries, fake kernel threads, LD_PRELOAD env.
+  for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    [ "$p" -gt 2 ] 2>/dev/null || continue
+    read -r pp _ <<< "$(ext_proc_stat "$p" 2>/dev/null)"
+    [ -n "$pp" ] || continue
+    comm=$(cat "$d/comm" 2>/dev/null)
+    exe=$(readlink "$d/exe" 2>/dev/null)
+    cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+    case "${cmd,,} ${exe,,}" in *cyberpatriot*|*/ccs/*|*ccsclient*) continue ;; esac
+    # Fake kernel thread name (real kernel threads have ppid=2 or pid=2 and no exe).
+    if [ "$pp" != "2" ] && [ -n "$exe" ]; then
+      case "$comm" in
+        kworker/*|ksoftirqd/*|migration/*|kswapd*|rcu_sched|kthreadd)
+          ext_kill_proc "$p" "fake kernel thread '$comm' running $exe" || true
+          continue ;;
+      esac
+    fi
+    # Deleted binary executing from temporary folder.
+    case "$exe" in
+      /tmp/*" (deleted)"|/var/tmp/*" (deleted)"|/dev/shm/*" (deleted)")
+        ext_kill_proc "$p" "process executing deleted temp binary ($exe)" || true
+        continue ;;
+    esac
+    # Reverse tunnels / covert remote proxies (skip if VPN required or README mentions tool).
+    if [ "${REQ_VPN:-no}" != "yes" ] && ! ext_tool_required "$cmd"; then
+      case "${exe##*/}" in
+        chisel|ngrok|frpc|frps|cloudflared|ligolo|bore|tmate|iodine|dnscat2|dnscat|ptunnel|httptunnel|hans|tailscaled|zerotier-one|pwncat|autossh)
+          ext_kill_proc "$p" "reverse tunnel / covert VPN process (${exe##*/})" || true
+          continue ;;
+      esac
+      if [[ "${cmd,,}" =~ ^([^[:space:]]*/)?(auto)?ssh[[:space:]].*-[a-z]*[rld][[:space:]]*([a-z0-9.*]+:)?[0-9]+(:|$|[[:space:]]) ]]; then
+        if ext_may_destroy; then ext_kill_proc "$p" "SSH port-forward/tunnel" || true
+        else ext_todo "persistence2" "Active SSH port-forward/tunnel process pid $p: ${cmd:0:140}"; fi
+        continue
+      fi
+    fi
+    # Check process environ for LD_PRELOAD / LD_AUDIT.
+    if [ -r "$d/environ" ] && tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -Eq '^(LD_PRELOAD|LD_AUDIT)='; then
+      envd=$(tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -E '^(LD_PRELOAD|LD_AUDIT)=.' | grep -vE 'libmozsandbox|libgtk3-nocsd|libjemalloc|libtcmalloc|libgamemode|/snap/|gameoverlay' | head -n 2 | tr '\n' ' ')
+      [ -n "$envd" ] && ext_todo "persistence2" "Program '$comm' (pid $p) was started with an injected library: $envd"
+    fi
+  done
+
+  # 10) Packet sniffers / raw sockets.
+  if command -v ss >/dev/null 2>&1; then
+    line=$(ss -H0wp 2>/dev/null | grep -vE 'NetworkManager|dhclient|systemd-network|wpa_supplicant|avahi' | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "persistence2" "Raw/packet sockets open (verify no sniffer): ${line:0:220}"
+  fi
+
+  # 11) APT/dpkg stealth: diversions of system binaries, held security packages, rogue APT keys/pins.
+  if command -v dpkg-divert >/dev/null 2>&1; then
+    while IFS= read -r line <&3; do
+      case "$line" in
+        "local diversion"*"bin/"*)
+          ext_todo "apt2" "A system program was renamed by hand (dpkg-divert): $line" ;;
+      esac
+    done 3< <(dpkg-divert --list 2>/dev/null)
+  fi
+  if command -v apt-mark >/dev/null 2>&1; then
+    for b in $(apt-mark showhold 2>/dev/null); do
+      case "$b" in
+        sudo|openssh-*|openssl|libssl*|libc6|linux-image*|linux-generic|bash|systemd|ufw|apache2*|nginx*|vsftpd|samba*|firefox*|chromium*|google-chrome*|mysql*|mariadb*|postgresql*|php*|exim4*|postfix*|bind9*)
+          if ext_may_destroy && apt-mark unhold "$b" >/dev/null 2>&1; then
+            ext_change "apt2" "$b" "unheld security-critical package" "package hold blocked security updates"
+          else
+            ext_todo "apt2" "Security-critical package is on hold: $b"
+          fi ;;
+        *) ext_todo "apt2" "Package on hold (verify intentional): $b" ;;
+      esac
+    done
+  fi
+
+  # 12) eBPF / kernel taint / DKMS visibility (forensics & detection).
+  if command -v bpftool >/dev/null 2>&1; then
+    line=$(bpftool prog show 2>/dev/null | grep -E 'name ' | head -n 10 | tr '\n' ' ')
+    [ -n "$line" ] && ext_note "kernel2" "Active eBPF programs: ${line:0:220}"
+  fi
+  if [ -r /proc/sys/kernel/tainted ]; then
+    b=$(cat /proc/sys/kernel/tainted 2>/dev/null)
+    [ -n "$b" ] && [ "$b" != "0" ] && ext_note "kernel2" "Kernel taint flag is $b (VM tools and drivers from outside the kernel set it)"
+  fi
+  if [ -d /var/lib/dkms ]; then
+    line=$(find /var/lib/dkms -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null)
+    [ -n "$line" ] && ext_note "kernel2" "DKMS modules present: $line"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2-4: Filesystem, mount options, GRUB hardening, deep attrs/ACLs,
+#         symlinks, hidden files, extended SUID/caps
+# ---------------------------------------------------------------------
+ext2_fstab_add_opts() {
+  local mp="$1" need="$2" f=/etc/fstab tmp opts o missing="" okb="no" prev
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp { found = 1 } END { exit !found }' "$f" 2>/dev/null || return 1
+  opts=$(awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp { print $4; exit }' "$f" 2>/dev/null)
+  for o in ${need//,/ }; do
+    case ",$opts," in *",$o,"*) ;; *) missing="${missing:+$missing,}$o" ;; esac
+  done
+  [ -n "$missing" ] || return 0
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  awk -v mp="$mp" -v add="$missing" '
+    $1 !~ /^#/ && $2 == mp && NF >= 4 { $4 = $4 "," add }
+    { print }' "$f" > "$tmp"
+  if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+    prev=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || { rm -f "$tmp"; return 1; }
+    cat "$f" > "$prev"
+    findmnt --verify >/dev/null 2>&1 && okb="yes"
+    ext_backup "$f"
+    cat "$tmp" > "$f"
+    if [ "$okb" = "yes" ] && ! findmnt --verify >/dev/null 2>&1; then
+      cat "$prev" > "$f"
+      rm -f "$tmp" "$prev"
+      ext_fail "fs2" "/etc/fstab check failed after adding $missing to $mp; restored"
+      return 1
+    fi
+    rm -f "$prev"
+    if mount -o "remount,$missing" "$mp" >/dev/null 2>&1; then
+      ext_change "fs2" "$mp" "hardened mount options ($missing)" "updated /etc/fstab and remounted"
+    else
+      ext_change "fs2" "$mp" "added mount options ($missing) to /etc/fstab" "takes effect on reboot"
+    fi
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+ext2_fs_mounts_perms() {
+  echo -e "\n${CPX_CYAN}--- CPX2: filesystem mounts, GRUB hardening, ACLs, attrs, symlinks, hidden files ---${N}"
+  local f d h a tgt kv lchg=0 add_args="" tmp
+
+  # 1) CIS mount options (only for existing separate mount points; safe for apt/boot).
+  ext2_fstab_add_opts /dev/shm "nodev,nosuid,noexec" || mount -o remount,nodev,nosuid,noexec /dev/shm >/dev/null 2>&1 || true
+  ext2_fstab_add_opts /tmp "nodev,nosuid" || true
+  ext2_fstab_add_opts /var/tmp "nodev,nosuid" || true
+  ext2_fstab_add_opts /home "nodev,nosuid" || true
+  ext2_fstab_add_opts /var/log "nodev,nosuid,noexec" || true
+  ext2_fstab_add_opts /var/log/audit "nodev,nosuid,noexec" || true
+
+  # 2) Clear +i/+a immutable/append-only attributes deeper than CPX15.
+  if command -v lsattr >/dev/null 2>&1; then
+    for d in /etc/systemd/system /etc/apt /etc/pam.d /etc/profile.d /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron /root/.ssh /usr/local/bin /usr/local/sbin; do
+      [ -d "$d" ] || continue
+      while IFS= read -r -d '' f <&3; do
+        a=$(lsattr -d -- "$f" 2>/dev/null | awk '{print $1}')
+        case "$a" in *i*|*a*) chattr -ia -- "$f" 2>/dev/null && ext_change "perms2" "$f" "cleared immutable/append-only attribute" ;; esac
+      done 3< <(find "$d" -xdev -maxdepth 3 \( -type f -o -type d \) ! -type l -print0 2>/dev/null)
+    done
+  fi
+
+  # 3) Config & log file permissions missed by CPX15.
+  for f in /etc/anacrontab /etc/crontab /etc/cron.allow /etc/at.allow /etc/default/grub /var/spool/cron/crontabs/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in /etc/cron.allow|/etc/at.allow) ext_tighten 640 "$f" ;; /var/spool/cron/crontabs/*) ext_tighten 600 "$f" ;; *) ext_tighten 600 "$f" root:root ;; esac
+  done
+  for f in /etc/cron.d/*; do [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 600 "$f" root:root; done
+  for d in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 700 "$f" root:root; done
+  done
+  for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /etc/security/*.conf /etc/pam.d/* /etc/logrotate.conf /etc/logrotate.d/* /etc/rsyslog.conf /etc/rsyslog.d/* /etc/resolv.conf /etc/fstab /etc/nsswitch.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in */opasswd) ext_tighten 600 "$f" root:root ;; *) ext_tighten 644 "$f" ;; esac
+  done
+  for f in /etc/audit/auditd.conf /etc/audit/rules.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 640 "$f" root:root
+  done
+  [ -d /var/log/audit ] && [ ! -L /var/log/audit ] && ext_tighten 750 /var/log/audit
+  if [ -d /var/log ]; then
+    while IFS= read -r -d '' f <&3; do
+      chmod g-wx,o-rwx -- "$f" 2>/dev/null && lchg=$((lchg + 1))
+    done 3< <(find /var/log -xdev -maxdepth 3 -type f ! -path '/var/log/journal/*' ! -name 'wtmp*' ! -name 'lastlog' ! -name 'btmp*' -perm /037 -print0 2>/dev/null)
+    [ "$lchg" -gt 0 ] && ext_change "perms2" "/var/log" "tightened log permissions (g-wx,o-rwx)" "$lchg file(s)"
+  fi
+
+  # 4) Extended ACL cleanup on sensitive config dirs/files.
+  if command -v getfacl >/dev/null 2>&1 && command -v setfacl >/dev/null 2>&1; then
+    for f in /etc/ssh/sshd_config.d/* /etc/cron.d/* /var/spool/cron/crontabs/* /etc/profile /etc/profile.d/* /etc/ld.so.conf.d/* /etc/systemd/system/* /etc/audit/* /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/hosts; do
+      [ -e "$f" ] || continue
+      if [ -n "$(getfacl --skip-base -p -- "$f" 2>/dev/null)" ]; then
+        setfacl -b -- "$f" 2>/dev/null && ext_change "perms2" "$f" "removed extended ACL"
+      fi
+    done
+  fi
+
+  # 5) Suspicious symlinks pointing to sensitive auth/key files.
+  for d in /tmp /var/tmp /dev/shm /home /var/www /srv/www; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      tgt=$(readlink -f -- "$f" 2>/dev/null)
+      case "$tgt" in
+        /etc/passwd|/etc/shadow|/etc/gshadow|/etc/sudoers|/etc/sudoers.d/*|/root/.ssh/*|/etc/ssh/ssh_host_*_key)
+          ext_protected_path "$f" && continue
+          if ext_may_destroy; then rm -f -- "$f" && ext_change "fs2" "$f" "removed suspicious symlink to $tgt"
+          else ext_todo "fs2" "Suspicious symlink $f -> $tgt"; fi ;;
+      esac
+    done 3< <(find "$d" -xdev -maxdepth 5 -type l -print0 2>/dev/null)
+  done
+
+  # 6) Hidden dotfiles/executables in temp/web/opt/usr/local directories.
+  for d in /tmp /var/tmp /dev/shm /var/www /srv/www /opt /usr/local/bin /usr/local/sbin; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      kv="${f##*/}"
+      case "$kv" in .X*-lock|.htaccess|.htpasswd|.gitignore|.gitkeep|.env|.placeholder) continue ;; esac
+      ext_pkg_owned "$f" && continue
+      ext_protected_path "$f" && continue
+      if [ -x "$f" ] || ext2_file_has_stealth "$f"; then
+        if ext_may_destroy; then ext_quarantine "$f" "hidden executable/suspicious dotfile in $d"
+        else ext_todo "fs2" "Hidden executable/suspicious dotfile: $f"; fi
+      fi
+    done 3< <(find "$d" -xdev -maxdepth 4 \( -path '*/.git/*' -o -path '*/node_modules/*' -o -path '*/.venv/*' -o -path '*/venv/*' \) -prune -o -type f -name '.*' -print0 2>/dev/null)
+  done
+
+  # 7) User .gnupg / DB history file permissions and password leak check.
+  while IFS= read -r h <&4; do
+    if [ -d "$h/.gnupg" ] && [ ! -L "$h/.gnupg" ]; then
+      ext_tighten 700 "$h/.gnupg"
+      while IFS= read -r -d '' f <&3; do ext_tighten 600 "$f"; done 3< <(find "$h/.gnupg" -maxdepth 2 -type f -print0 2>/dev/null)
+    fi
+    for f in "$h/.mysql_history" "$h/.psql_history" "$h/.sqlite_history"; do
+      [ -f "$f" ] || continue
+      ext_tighten 600 "$f"
+      grep -Eiq '(identified[[:space:]]+by|password|passwd)' "$f" 2>/dev/null && ext_todo "accounts2" "Database history may contain credentials: $f"
+    done
+  done 4< <(ext_homes)
+
+  # 8) Extra SUID/SGID check for binaries outside CPX_NEVER_SUID.
+  for kv in rsync strace ltrace perf docker podman nsenter setpriv systemd-run journalctl; do
+    f=$(command -v "$kv" 2>/dev/null) || continue
+    [ -f "$f" ] || continue
+    if [ -n "$(find "$f" \( -perm -4000 -o -perm -2000 \) 2>/dev/null)" ]; then
+      chmod u-s,g-s -- "$f" 2>/dev/null && ext_change "suid2" "$f" "removed SUID/SGID from $kv"
+    fi
+  done
+
+  # 9) GRUB kernel hardening flags (audit=1, audit_backlog_limit=8192, pti=on, slab_nomerge, init_on_alloc=1).
+  f=/etc/default/grub
+  if [ -f "$f" ] && [ ! -L "$f" ] && command -v update-grub >/dev/null 2>&1; then
+    for kv in audit=1 audit_backlog_limit=8192 pti=on slab_nomerge init_on_alloc=1; do
+      grep -Eq "^[[:space:]]*GRUB_CMDLINE_LINUX(_DEFAULT)?=.*[\"[:space:]]${kv%%=*}([=\"[:space:]]|\$)" "$f" 2>/dev/null || add_args="${add_args:+$add_args }$kv"
+    done
+    if [ -n "$add_args" ]; then
+      ext_backup "$f"
+      tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+      if [ -n "$tmp" ]; then
+        awk -v add="$add_args" '
+          !done && /^[ \t]*GRUB_CMDLINE_LINUX="[^"]*"/ {
+            if (match($0, /"[^"]*"/)) {
+              inner = substr($0, RSTART + 1, RLENGTH - 2)
+              sep = (inner == "" ? "" : " ")
+              $0 = substr($0, 1, RSTART) inner sep add substr($0, RSTART + RLENGTH - 1)
+              done = 1
+            }
+          }
+          { print }
+          END { if (!done) print "GRUB_CMDLINE_LINUX=\"" add "\"" }' "$f" > "$tmp"
+        cat "$tmp" > "$f"
+        rm -f "$tmp"
+        if update-grub >/dev/null 2>&1; then
+          ext_change "grub2" "$f" "added kernel hardening boot args" "$add_args"
+        else
+          ext_restore "$f"
+          update-grub >/dev/null 2>&1 || true
+          ext_fail "grub2" "update-grub failed after adding boot args; restored"
+        fi
+      fi
+    fi
+
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2-5: Firewall conflicts/loopback, extra sysctl, extra kmods,
+#         systemd-resolved, AppArmor enforcement, container hygiene
+# ---------------------------------------------------------------------
+ext2_network_kernel_mac() {
+  echo -e "\n${CPX_CYAN}--- CPX2: firewall conflicts, extra sysctl/kmods, resolved, AppArmor, containers ---${N}"
+  local f m line tmp
+
+  # 1) UFW loopback hygiene & conflicting nftables.service check.
+  if command -v ufw >/dev/null 2>&1 && [ "${FIREWALL_REQUIRED:-yes}" != "no" ] && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if ! ufw status verbose 2>/dev/null | grep -Eq 'Anywhere on lo.*ALLOW IN'; then
+      ufw allow in on lo >/dev/null 2>&1 && ufw allow out on lo >/dev/null 2>&1 && \
+      ufw deny in from 127.0.0.0/8 >/dev/null 2>&1 && ufw deny in from ::1 >/dev/null 2>&1 && \
+      ext_change "firewall2" "ufw" "added CIS loopback rules (allow lo, deny spoofed 127.0.0.0/8 and ::1)"
+    fi
+    if ext_unit_exists nftables.service && systemctl is-enabled --quiet nftables.service 2>/dev/null; then
+      # Stopping nftables.service flushes every rule, so UFW has to load its own rules again.
+      if ext_may_destroy && systemctl disable --now nftables.service >/dev/null 2>&1; then
+        ufw reload >/dev/null 2>&1 || ufw --force enable >/dev/null 2>&1
+        ext_change "firewall2" "nftables.service" "disabled" "it clears the UFW rules at boot"
+      else
+        ext_todo "firewall2" "Both UFW and nftables.service are enabled - verify rules do not conflict"
+      fi
+    fi
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    line=$(ip -o link show 2>/dev/null | grep 'PROMISC' | awk -F: '{print $2}' | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "network2" "Network interface(s) in PROMISC mode (possible sniffer): $line"
+    if [ "${REQ_VPN:-no}" != "yes" ]; then
+      line=$(ip -o link show 2>/dev/null | awk -F: '{print $2}' | tr -d ' ' | grep -E '^(tun|tap|wg|zt|tailscale)[0-9]*' | tr '\n' ' ')
+      [ -n "$line" ] && ext_todo "network2" "VPN/tunnel interface(s) detected (verify README requires): $line"
+    fi
+  fi
+
+  # 2) Extra CIS sysctl keys not set by CPX9.
+  f=/etc/sysctl.d/99-cp-ext2.conf
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+  if [ -n "$tmp" ]; then
+    {
+      echo "# CyberPatriot CPX2 extra kernel/network hardening"
+      for line in \
+        net.ipv4.conf.all.arp_ignore=1 \
+        net.ipv4.conf.all.arp_announce=2 \
+        net.ipv4.conf.default.arp_ignore=1 \
+        net.ipv4.conf.default.arp_announce=2 \
+        net.ipv4.icmp_ratelimit=100 \
+        net.ipv4.tcp_timestamps=0 \
+        net.ipv6.conf.all.autoconf=0 \
+        net.ipv6.conf.default.autoconf=0 \
+        net.ipv6.conf.all.use_tempaddr=2 \
+        net.ipv6.conf.default.use_tempaddr=2 \
+        vm.mmap_min_addr=65536 \
+        kernel.core_uses_pid=1; do
+        m="${line%%=*}"
+        [ -e "/proc/sys/${m//.//}" ] && echo "$m = ${line#*=}"
+      done
+    } > "$tmp"
+    if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+      ext_backup "$f"
+      cat "$tmp" > "$f"
+      chmod 644 "$f" 2>/dev/null
+      sysctl --system >/dev/null 2>&1 || true
+      ext_change "sysctl2" "$f" "applied extra kernel/network sysctl parameters"
+    fi
+    rm -f "$tmp"
+  fi
+
+  # 3) Extra exotic kernel module blacklists + unload currently loaded ones.
+  f=/etc/modprobe.d/cpx2-blacklist.conf
+  if [ ! -f "$f" ]; then
+    {
+      echo "# CyberPatriot CPX2 extra kernel module blacklists"
+      for m in can atm ax25 netrom rose nfc appletalk ipx decnet x25 econet vivid; do
+        echo "install $m /bin/false"
+        echo "blacklist $m"
+      done
+
+      if ! ext_word_in bluetooth "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}"; then
+        echo "install bluetooth /bin/false"
+        echo "blacklist bluetooth"
+        echo "install btusb /bin/false"
+        echo "blacklist btusb"
+      fi
+    } > "$f"
+    chmod 644 "$f" 2>/dev/null
+    ext_change "kernel2" "$f" "blacklisted extra unused kernel modules"
+  fi
+  for m in dccp sctp rds tipc cramfs freevxfs jffs2 hfs hfsplus can atm ax25 netrom rose nfc appletalk ipx decnet x25 econet vivid; do
+    if lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$m"; then
+      modprobe -r "$m" >/dev/null 2>&1 && ext_change "kernel2" "$m" "unloaded blacklisted kernel module"
+    fi
+  done
+
+  # 4) systemd-resolved: disable LLMNR and MulticastDNS.
+  if [ -d /etc/systemd ] && { ext_unit_exists systemd-resolved.service || [ -f /etc/systemd/resolved.conf ]; }; then
+    mkdir -p /etc/systemd/resolved.conf.d 2>/dev/null
+    f=/etc/systemd/resolved.conf.d/99-cpx2.conf
+    if [ ! -f "$f" ]; then
+      printf '[Resolve]\nLLMNR=no\nMulticastDNS=no\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      systemctl is-active --quiet systemd-resolved 2>/dev/null && systemctl restart systemd-resolved >/dev/null 2>&1 || true
+      ext_change "network2" "$f" "disabled LLMNR and MulticastDNS"
+    fi
+  fi
+
+  # 5) Check /etc/resolv.conf for unexpected non-private/non-standard nameservers.
+  if [ -f /etc/resolv.conf ]; then
+    line=$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null | grep -Ev '^(127\.|::1|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|208\.67\.22[02]\.22[02])' | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "network2" "Unusual DNS nameserver(s) in /etc/resolv.conf: $line"
+  fi
+
+  # 6) AppArmor: enforce key daemon profiles stuck in complain mode.
+  if command -v aa-enforce >/dev/null 2>&1 && [ -d /etc/apparmor.d ] && systemctl is-active --quiet apparmor 2>/dev/null; then
+    for prof in /etc/apparmor.d/usr.sbin.apache2 /etc/apparmor.d/usr.sbin.nginx /etc/apparmor.d/usr.sbin.mysqld /etc/apparmor.d/usr.sbin.vsftpd /etc/apparmor.d/usr.sbin.smbd /etc/apparmor.d/usr.sbin.named /etc/apparmor.d/usr.sbin.cupsd /etc/apparmor.d/usr.sbin.tcpdump /etc/apparmor.d/usr.sbin.ntpd /etc/apparmor.d/usr.sbin.chronyd /etc/apparmor.d/usr.sbin.rsyslogd; do
+      [ -f "$prof" ] || continue
+      if command -v aa-status >/dev/null 2>&1 && aa-status 2>/dev/null | awk '/complain mode/{f=1;next} /profiles are in|processes are/{f=0} f' | grep -q "${prof##*/}"; then
+        aa-enforce "$prof" >/dev/null 2>&1 && ext_change "apparmor2" "$prof" "switched from complain to enforce mode"
+      fi
+    done
+    if command -v aa-status >/dev/null 2>&1; then
+      line=$(aa-status 2>/dev/null | grep -E '^[0-9]+ profiles are in complain mode' | head -n 1)
+      case "$line" in ""|"0 "*) ;; *) ext_note "apparmor2" "AppArmor reports: $line" ;; esac
+    fi
+  fi
+
+  # 7) Container hygiene (Docker/Podman/LXC).
+  if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then
+    [ -S /var/run/docker.sock ] && ext_tighten 660 /var/run/docker.sock
+    line=$(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "docker2" "Running Docker containers (verify README requires): $line"
+    if command -v python3 >/dev/null 2>&1; then
+      for m in $(docker ps -q 2>/dev/null); do
+        if docker inspect --format '{{.HostConfig.Privileged}} {{.HostConfig.NetworkMode}} {{range .Mounts}}{{.Source}} {{end}}' "$m" 2>/dev/null | grep -Eq '(^true |^[^ ]* host | / | /etc | /root )'; then
+          ext_todo "docker2" "Container $m is privileged, uses host network, or mounts sensitive host paths"
+        fi
+      done
+    fi
+    f=/etc/docker/daemon.json
+    if [ -f "$f" ] && command -v python3 >/dev/null 2>&1; then
+      tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+      if [ -n "$tmp" ] && python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+ch=False
+for k,v in [("no-new-privileges",True),("live-restore",True)]:
+    if d.get(k) != v: d[k]=v; ch=True
+if ch: print(json.dumps(d,indent=2))
+' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        ext_backup "$f"
+        cat "$tmp" > "$f"
+        ext_change "docker2" "$f" "enabled no-new-privileges and live-restore"
+        ext_restart_or_restore docker "$f" || true
+      fi
+      rm -f "$tmp"
+    fi
+  fi
+  ext_word_in podman "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}" || ext_svc_off podman.socket "Podman socket not required by README" || true
+  if ! ext_word_in lxc "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}" && ! ext_word_in lxd "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}"; then
+    ext_svc_off lxc.service "LXC not required by README" || true
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2-6: Extra services, packages, Snap/Flatpak, web/DB/DNS/mail/proxy,
+#         auditd/rsyslog/fail2ban/chrony/rkhunter, Chrome/Firefox/Thunderbird,
+#         Ubuntu/Mint/Debian OS-specific gaps
+# ---------------------------------------------------------------------
+ext2_services_apps_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX2: extra services, apps, databases, browsers, OS-specific hardening ---${N}"
+  local f d h p s tmp ch line f2b_backend
+
+  # 1) Disable telemetry, LAN sharing, and extra remote-access services.
+  for s in warpinator.service whoopsie.service kerneloops.service ubuntu-report.service \
+           rustdesk.service nxserver.service webmin.service usermin.service guacd.service \
+           shellinabox.service ttyd.service wetty.service ModemManager.service rsync.socket; do
+    ext_svc_off "$s" "unneeded telemetry, sharing, or remote-access service" || true
+  done
+  if [ "${REQ_NFS:-no}" != "yes" ]; then
+    for s in nfs-mountd.service nfs-idmapd.service nfs-blkmap.service rpc-statd.service; do
+      ext_svc_off "$s" "NFS not required by README" || true
+    done
+  fi
+  if ! ext_word_in bluetooth "${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}"; then
+    ext_svc_off bluetooth.service "Bluetooth not required by README" || true
+  fi
+
+  # 2) Extra prohibited packages not in CPX_EXTRA_PROHIBITED.
+  local extra_pkgs="netdiscover scapy evil-winrm bloodhound w3af setoolkit chisel ngrok cloudflared tailscale zerotier-one nomachine webmin usermin guacamole shellinabox ttyd aria2 xmrig cpuminer radare2 lutris retroarch pcsx2 dolphin-emu kodi plexmediaserver jellyfin doom quake wine wine64 winetricks popcorntime transmission qbittorrent deluge frostwire syncthing teamviewer anydesk tightvncserver tigervnc-standalone-server x11vnc realvnc-vnc-server vnc4server vino xrdp warpinator popularity-contest whoopsie"
+  local -A inst2=()
+  while IFS= read -r p; do [ -n "$p" ] && inst2[$p]=1; done < <(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}')
+  for p in $extra_pkgs; do
+    [ -n "${inst2[$p]+x}" ] || continue
+    ext_word_in "$p" "${REQUIRED_SOFTWARE:-} ${KEEP_SERVICES:-}" && continue
+    case "$p" in
+      xrdp|x11vnc|vino|tightvncserver|tigervnc-standalone-server|realvnc-vnc-server|vnc4server|teamviewer|anydesk|rustdesk|nomachine)
+        [ "${REQ_REMOTE_ACCESS:-no}" = "yes" ] && continue ;;
+      tailscale|zerotier-one)
+        [ "${REQ_VPN:-no}" = "yes" ] && continue ;;
+    esac
+    ext_purge_pkg "$p" || true
+  done
+
+  # Broader Snap & Flatpak prohibited sweep (hacking/tunnels/P2P/games/remote-access).
+  local re_bad_app='(wireshark|nmap|hydra|john|hashcat|sqlmap|metasploit|chisel|ngrok|rustdesk|nomachine|webmin|cockpit|qbittorrent|transmission|deluge|rtorrent|kodi|lutris|steam|minecraft|retroarch|wine|torbrowser|tor-browser|xmrig|anydesk|teamviewer)'
+  if command -v snap >/dev/null 2>&1; then
+    while IFS= read -r s <&3; do
+      [ -n "$s" ] || continue
+      if [[ "${s,,}" =~ $re_bad_app ]] && ! ext_tool_required "$s"; then
+        if ext_may_destroy && timeout 300 snap remove --purge "$s" >/dev/null 2>&1; then ext_change "packages2" "snap:$s" "removed prohibited snap"
+        else ext_todo "packages2" "Review snap package: $s"; fi
+      fi
+    done 3< <(snap list 2>/dev/null | awk 'NR > 1 {print $1}')
+  fi
+  if command -v flatpak >/dev/null 2>&1; then
+    while IFS= read -r s <&3; do
+      [ -n "$s" ] || continue
+      if [[ "${s,,}" =~ $re_bad_app ]] && ! ext_tool_required "$s"; then
+        if ext_may_destroy && timeout 300 flatpak uninstall -y "$s" >/dev/null 2>&1; then ext_change "packages2" "flatpak:$s" "removed prohibited flatpak"
+        else ext_todo "packages2" "Review flatpak app: $s"; fi
+      fi
+    done 3< <(flatpak list --app --columns=application 2>/dev/null | sort -u)
+  fi
+
+  # Report compilers (never auto-purge in case README/build needs them).
+  line=""
+  for p in gcc g++ clang nasm rustc go; do command -v "$p" >/dev/null 2>&1 && line="${line:+$line }$p"; done
+  [ -n "$line" ] && ext_note "packages2" "Compilers installed: $line"
+
+  # 3) Lighttpd / Caddy / Tomcat / Nginx headers / PHP extras.
+  if [ -f /etc/lighttpd/lighttpd.conf ] && command -v lighttpd >/dev/null 2>&1; then
+    f=/etc/lighttpd/lighttpd.conf
+    ch=0
+    if grep -Eq '^[[:space:]]*dir-listing[.]activate[[:space:]]*=[[:space:]]*"enable"' "$f"; then
+      ext_backup "$f"
+      sed -i -E 's/(dir-listing[.]activate[[:space:]]*=[[:space:]]*)"enable"/\1"disable"/' "$f"; ch=1
+    fi
+    if ! grep -Eq '^[[:space:]]*server[.]tag[[:space:]]*=' "$f"; then
+      ext_backup "$f"; ext_append_line "$f" 'server.tag = "lighttpd"'; ch=1
+    fi
+    if [ "$ch" -eq 1 ]; then
+      if lighttpd -t -f "$f" >/dev/null 2>&1; then
+        ext_change "web2" "$f" "hardened lighttpd (dir-listing off, server.tag hidden)"
+        ext_restart_or_restore lighttpd "$f" || true
+      else
+        ext_restore "$f"; ext_fail "web2" "lighttpd -t failed; restored"
+      fi
+    fi
+  fi
+  if [ -f /etc/caddy/Caddyfile ] && grep -Eiq '(file_server[[:space:]]+browse|admin[[:space:]]+0[.]0[.]0[.]0|admin[[:space:]]+:)' /etc/caddy/Caddyfile; then
+    ext_todo "web2" "Review /etc/caddy/Caddyfile for directory browsing or exposed admin API"
+  fi
+  for d in /var/lib/tomcat*/webapps /opt/tomcat*/webapps; do
+    [ -d "$d" ] || continue
+    for p in examples docs host-manager; do
+      if [ -d "$d/$p" ] && ext_may_destroy; then
+        ext_quarantine "$d/$p" "unneeded Tomcat sample/admin webapp"
+      fi
+    done
+    [ -d "$d/manager" ] && ext_todo "web2" "Tomcat manager app present: $d/manager (remove unless README requires)"
+  done
+  for f in /etc/tomcat*/server.xml /opt/tomcat*/conf/server.xml; do
+    [ -f "$f" ] || continue
+    if grep -q 'autoDeploy="true"' "$f"; then
+      ext_backup "$f"
+      sed -i 's/autoDeploy="true"/autoDeploy="false"/g' "$f"
+      ext_change "web2" "$f" "disabled Tomcat autoDeploy"
+    fi
+  done
+  if [ -d /etc/nginx/conf.d ] && command -v nginx >/dev/null 2>&1; then
+    f=/etc/nginx/conf.d/99-cpx2-headers.conf
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX2NGX'
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+CPX2NGX
+      chmod 644 "$f" 2>/dev/null
+      if nginx -t >/dev/null 2>&1; then
+        ext_change "nginx2" "$f" "added HTTP security headers"
+        systemctl is-active --quiet nginx 2>/dev/null && systemctl reload nginx >/dev/null 2>&1 || true
+      else
+        rm -f "$f"
+      fi
+    fi
+  fi
+  for f in /etc/php/*/apache2/php.ini /etc/php/*/fpm/php.ini /etc/php/*/cgi/php.ini; do
+    [ -f "$f" ] || continue
+    ext_kv "$f" session.cookie_samesite Strict " = " php2 || true
+    ext_kv "$f" cgi.fix_pathinfo 0 " = " php2 || true
+    ext_kv "$f" enable_dl Off " = " php2 || true
+  done
+  for f in /etc/php/*/fpm/pool.d/*.conf; do
+    [ -f "$f" ] || continue
+    if grep -Eq '^[[:space:]]*(user|group)[[:space:]]*=[[:space:]]*root[[:space:]]*$' "$f" && id www-data >/dev/null 2>&1; then
+      ext_backup "$f"
+      sed -i -E 's/^([[:space:]]*(user|group)[[:space:]]*=[[:space:]]*)root[[:space:]]*$/\1www-data/' "$f"
+      ext_change "php2" "$f" "switched php-fpm pool from root to www-data"
+    fi
+  done
+
+  # 4) Extra DB hardening: MongoDB, Redis dangerous commands, MySQL skip-show-database, PostgreSQL DDL logging.
+  f=/etc/mongod.conf
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    ch=0
+    if ! ext_port_readme_allowed 27017 tcp && grep -Eq '^[[:space:]]*bindIp:[[:space:]]*(0[.]0[.]0[.]0|::)' "$f"; then
+      ext_backup "$f"
+      sed -i -E 's/^([[:space:]]*bindIp:[[:space:]]*).*/\1127.0.0.1/' "$f"; ch=1
+      ext_change "mongodb2" "$f" "bound MongoDB to 127.0.0.1"
+    fi
+    if ! grep -Eq '^[[:space:]]*authorization:[[:space:]]*enabled' "$f"; then
+      ext_todo "mongodb2" "MongoDB authorization not confirmed enabled in $f"
+    fi
+    [ "$ch" -eq 1 ] && ext_restart_or_restore mongod "$f" || true
+  fi
+  f=/etc/redis/redis.conf
+  if [ -f "$f" ]; then
+    ch=0
+    for p in FLUSHALL FLUSHDB DEBUG; do
+      if ! grep -Eq "^[[:space:]]*rename-command[[:space:]]+$p[[:space:]]+\"\"" "$f"; then
+        ext_backup "$f"
+        ext_append_line "$f" "rename-command $p \"\""
+        ch=1
+      fi
+    done
+    [ "$ch" -eq 1 ] && { ext_change "redis2" "$f" "disabled dangerous Redis commands (FLUSHALL, FLUSHDB, DEBUG)"; ext_restart_or_restore redis-server "$f" || true; }
+  fi
+  for f in /etc/postgresql/*/*/postgresql.conf; do
+    [ -f "$f" ] || continue
+    ext_kv "$f" log_statement "'ddl'" " = " postgresql2 || true
+
+  done
+  if [ -d /etc/mysql ] && [ -d /etc/mysql/conf.d ]; then
+    f=/etc/mysql/conf.d/99-cpx2.cnf
+    if [ ! -f "$f" ]; then
+      # "loose_" makes MySQL/MariaDB skip an option its version does not know instead of refusing to start.
+      printf '[mysqld]\nloose_skip_show_database\nloose_local_infile=0\nloose_skip_symbolic_links\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      ch=1
+      for s in mysql mariadb; do
+        systemctl is-active --quiet "$s" 2>/dev/null || continue
+        if ! systemctl restart "$s" >/dev/null 2>&1 || ! systemctl is-active --quiet "$s" 2>/dev/null; then
+          rm -f "$f"; ch=0
+          systemctl restart "$s" >/dev/null 2>&1 || true
+          ext_fail "mysql2" "$s did not start with $f; file removed"
+        fi
+        break
+      done
+      [ "$ch" -eq 1 ] && ext_change "mysql2" "$f" "added skip-show-database, local-infile=0, no symbolic links"
+    fi
+  fi
+
+  # 5) Mail/DNS/Proxy/VPN: Debian Exim4, dnsmasq, unbound, Squid extras, OpenVPN/WireGuard perms.
+  f=/etc/exim4/update-exim4.conf.conf
+  if [ -f "$f" ] && [ "${REQ_MAIL:-no}" != "yes" ] && command -v update-exim4.conf >/dev/null 2>&1; then
+    ch=0
+    ext_kv "$f" dc_eximconfig_configtype "'local'" "=" mail2 && ch=1 || true
+    ext_kv "$f" dc_local_interfaces "'127.0.0.1 ; ::1'" "=" mail2 && ch=1 || true
+    if [ "$ch" -eq 1 ]; then
+      update-exim4.conf >/dev/null 2>&1 && ext_restart_or_restore exim4 "$f" || true
+    fi
+  fi
+  f=/etc/dnsmasq.conf
+  if [ -f "$f" ] && [ "${REQ_DNS:-no}" != "yes" ] && command -v dnsmasq >/dev/null 2>&1; then
+    ch=0
+    if ! grep -Eq '^[[:space:]]*bind-interfaces' "$f"; then ext_backup "$f"; ext_append_line "$f" "bind-interfaces"; ch=1; fi
+    if ! grep -Eq '^[[:space:]]*listen-address=' "$f"; then ext_backup "$f"; ext_append_line "$f" "listen-address=127.0.0.1"; ch=1; fi
+    [ "$ch" -eq 1 ] && { ext_change "dns2" "$f" "restricted dnsmasq to loopback"; ext_restart_or_restore dnsmasq "$f" || true; }
+  fi
+  if [ -d /etc/unbound/unbound.conf.d ] && command -v unbound-checkconf >/dev/null 2>&1; then
+    f=/etc/unbound/unbound.conf.d/99-cpx2.conf
+    if [ ! -f "$f" ]; then
+      printf 'server:\n    hide-identity: yes\n    hide-version: yes\n    qname-minimisation: yes\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      if unbound-checkconf >/dev/null 2>&1; then ext_change "dns2" "$f" "hardened unbound (hide-identity/version, qname-minimisation)"
+      else rm -f "$f"; fi
+    fi
+  fi
+  for f in /etc/squid/squid.conf /etc/squid3/squid.conf; do
+    [ -f "$f" ] || continue
+    ch=0
+    if ! grep -Eq '^[[:space:]]*httpd_suppress_version_string[[:space:]]+on' "$f"; then ext_backup "$f"; ext_append_line "$f" "httpd_suppress_version_string on"; ch=1; fi
+    if ! grep -Eq '^[[:space:]]*forwarded_for[[:space:]]+off' "$f"; then ext_backup "$f"; ext_append_line "$f" "forwarded_for off"; ch=1; fi
+    [ "$ch" -eq 1 ] && ext_change "proxy2" "$f" "hid Squid version and forwarded_for header"
+  done
+  for d in /etc/openvpn /etc/wireguard; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      ext_tighten 600 "$f" root:root
+      if [[ "$f" == /etc/openvpn/* ]] && grep -Eiq '^(cipher[[:space:]]+(BF-CBC|DES|RC4)|auth-user-pass[[:space:]]+/)' "$f" 2>/dev/null; then
+        ext_todo "vpn2" "OpenVPN config uses weak cipher or plaintext creds file: $f"
+      fi
+    done 3< <(find "$d" -maxdepth 3 -type f \( -name '*.conf' -o -name '*.ovpn' -o -name '*.key' -o -name '*.pem' \) -print0 2>/dev/null)
+  done
+
+  # 6) auditd.conf, rsyslog remote forwarding audit, Fail2ban sshd jail, chrony cmdport 0, rkhunter hardening.
+  f=/etc/audit/auditd.conf
+  if [ -f "$f" ]; then
+    ext_kv "$f" max_log_file_action keep_logs " = " audit2 || true
+    ext_kv "$f" space_left_action syslog " = " audit2 || true
+    ext_kv "$f" admin_space_left_action suspend " = " audit2 || true
+    ext_kv "$f" disk_full_action syslog " = " audit2 || true
+  fi
+
+  if command -v fail2ban-client >/dev/null 2>&1 && [ "${ENABLE_FAIL2BAN:-yes}" != "no" ]; then
+    mkdir -p /etc/fail2ban/jail.d 2>/dev/null
+    f=/etc/fail2ban/jail.d/99-cpx2-sshd.local
+    if [ ! -f "$f" ] && [ "${SSH_REQUIRED:-no}" = "yes" ]; then
+      if [ -f /var/log/auth.log ]; then f2b_backend="auto"; else f2b_backend="systemd"; fi
+      printf '[sshd]\nenabled = true\nbackend = %s\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n' "$f2b_backend" > "$f"
+      chmod 644 "$f" 2>/dev/null
+      if fail2ban-client -t >/dev/null 2>&1; then
+        systemctl enable --now fail2ban >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1 || true
+        ext_change "fail2ban2" "$f" "enabled Fail2ban sshd jail (backend=$f2b_backend)"
+      else
+        rm -f "$f"
+      fi
+    fi
+  fi
+  if [ -d /etc/chrony/conf.d ]; then
+    f=/etc/chrony/conf.d/99-cpx2.conf
+    if [ ! -f "$f" ]; then
+      printf 'cmdport 0\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      systemctl is-active --quiet chrony 2>/dev/null && systemctl restart chrony >/dev/null 2>&1 || true
+      ext_change "time2" "$f" "disabled chrony remote command port (cmdport 0)"
+    fi
+  fi
+  if [ -f /etc/rkhunter.conf ]; then
+    ext_kv /etc/rkhunter.conf ALLOW_SSH_ROOT_USER no "=" scanner2 || true
+    ext_kv /etc/rkhunter.conf WEB_CMD '""' "=" scanner2 || true
+  fi
+
+  # 7) Chrome/Chromium + Firefox policies.json merge + Thunderbird hardening.
+  if [ "${HARDEN_BROWSER:-yes}" != "no" ] && command -v python3 >/dev/null 2>&1; then
+    for d in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/chromium-browser/policies/managed; do
+      [ -d "${d%/managed}" ] || [ -d "$d" ] || continue
+      mkdir -p "$d" 2>/dev/null || continue
+      f="$d/99-cpx2.json"
+      if [ ! -f "$f" ]; then
+        cat > "$f" <<'CPX2CHR'
+{
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "SafeBrowsingProtectionLevel": 2,
+  "SafeBrowsingForTrustedSourcesEnabled": true,
+  "BlockThirdPartyCookies": true,
+  "DefaultPopupsSetting": 2,
+  "PasswordManagerEnabled": false,
+  "SitePerProcess": true,
+  "SSLVersionMin": "tls1.2",
+  "DownloadRestrictions": 1,
+  "DefaultGeolocationSetting": 2,
+  "MetricsReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "RemoteDebuggingAllowed": false,
+  "HttpsOnlyMode": "force_enabled"
+}
+CPX2CHR
+        chmod 644 "$f" 2>/dev/null
+        ext_change "browser2" "$f" "wrote modern Chrome/Chromium managed policy"
+      fi
+    done
+    for f in /etc/firefox/policies/policies.json /etc/firefox-esr/policies/policies.json /usr/lib/firefox/distribution/policies.json /usr/lib/firefox-esr/distribution/policies.json; do
+      [ -d "${f%/*}" ] || continue
+      tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || continue
+      if python3 -c 'import json,os,sys
+p=sys.argv[1]
+data={}
+if os.path.exists(p):
+    try: data=json.load(open(p))
+    except Exception: data={}
+pol=data.setdefault("policies",{})
+ch=False
+want={
+  "DisableTelemetry": True,
+  "DisableFirefoxStudies": True,
+  "DisablePocket": True,
+  "DisableFormHistory": True,
+  "OfferToSaveLogins": False,
+  "PasswordManagerEnabled": False,
+  "HttpsOnlyMode": "enabled",
+  "SSLVersionMin": "tls1.2",
+  "ExtensionUpdate": True,
+  "AppAutoUpdate": True,
+  "DisableAppUpdate": False,
+  "PopupBlocking": {"Default": True, "Locked": True},
+  "EnableTrackingProtection": {"Value": True, "Cryptomining": True, "Fingerprinting": True}
+}
+for k,v in want.items():
+    if pol.get(k) != v:
+        pol[k]=v; ch=True
+if ch: print(json.dumps(data,indent=2))
+' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        [ -f "$f" ] && ext_backup "$f"
+        cat "$tmp" > "$f"
+        chmod 644 "$f" 2>/dev/null
+        ext_change "browser2" "$f" "merged hardened Firefox enterprise policies"
+      fi
+      rm -f "$tmp"
+    done
+  fi
+
+  # Firefox extensions inventory + Thunderbird profile hardening.
+  while IFS= read -r h <&4; do
+    for f in "$h"/.mozilla/firefox/*/extensions.json "$h"/snap/firefox/common/.mozilla/firefox/*/extensions.json; do
+      [ -f "$f" ] && command -v python3 >/dev/null 2>&1 || continue
+      line=$(python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+xs=[a.get("defaultLocale",{}).get("name",a.get("id","?")) for a in d.get("addons",[]) if a.get("type")=="extension" and a.get("location") not in ("app-builtin","app-system-defaults")]
+print(", ".join(xs))' "$f" 2>/dev/null)
+      [ -n "$line" ] && ext_todo "browser2" "Firefox add-ons in $f (remove unauthorized): $line"
+    done
+    if ! pgrep -x thunderbird >/dev/null 2>&1; then
+      for d in "$h"/.thunderbird/*/ "$h"/snap/thunderbird/common/.thunderbird/*/; do
+        [ -d "$d" ] && [ -f "${d}prefs.js" ] || continue
+        f="${d}user.js"
+        if [ ! -f "$f" ] || ! grep -q 'CPX2 Thunderbird' "$f" 2>/dev/null; then
+          cat >> "$f" <<'CPX2TB'
+// CPX2 Thunderbird hardening
+user_pref("javascript.enabled", false);
+user_pref("mailnews.message_display.disable_remote_image", true);
+user_pref("security.tls.version.min", 3);
+user_pref("signon.rememberSignons", false);
+CPX2TB
+          chown --reference="$d" "$f" 2>/dev/null || true
+          chmod 644 "$f" 2>/dev/null
+          ext_change "browser2" "$f" "hardened Thunderbird profile (no JS, no remote images, TLS 1.2+, no saved passwords)"
+        fi
+      done
+    fi
+  done 4< <(ext_homes)
+
+  # 8) OS-specific: Ubuntu GDM3 user list/banner, Mint Cinnamon dconf permissions & Timeshift, Samba usershares.
+  if [ -d /etc/gdm3 ] && command -v dconf >/dev/null 2>&1; then
+    mkdir -p /etc/dconf/profile /etc/dconf/db/gdm.d 2>/dev/null
+    if [ ! -f /etc/dconf/profile/gdm ]; then
+      printf 'user-db:user\nsystem-db:gdm\nfile-db:/usr/share/gdm/greeter-dconf-defaults\n' > /etc/dconf/profile/gdm
+      chmod 644 /etc/dconf/profile/gdm 2>/dev/null
+    fi
+    f=/etc/dconf/db/gdm.d/99-cpx2-login
+    if [ ! -f "$f" ]; then
+      printf "[org/gnome/login-screen]\ndisable-user-list=true\nbanner-message-enable=true\nbanner-message-text='Authorized use only. Activity is monitored and logged.'\n" > "$f"
+      chmod 644 "$f" 2>/dev/null
+      (umask 022; dconf update) >/dev/null 2>&1 && ext_change "display2" "$f" "hid GDM3 user list and enabled login warning banner"
+    fi
+  fi
+  if [ -d /etc/linuxmint ]; then
+
+    if [ -d /etc/dconf/db ] && command -v dconf >/dev/null 2>&1; then
+      find /etc/dconf/db -maxdepth 1 -type f -exec chmod 644 {} + 2>/dev/null || true
+    fi
+  fi
+  if [ -d /var/lib/samba/usershares ] && { [ "${REQ_SAMBA:-no}" != "yes" ] || [ "${SAMBA_GUEST_OK:-no}" != "yes" ]; }; then
+    for f in /var/lib/samba/usershares/*; do
+      [ -f "$f" ] || continue
+      if [ "${REQ_SAMBA:-no}" != "yes" ] && ext_may_destroy; then
+        ext_quarantine "$f" "Samba usershare present while Samba is not required"
+      elif grep -Eiq '^guest_ok=y' "$f" 2>/dev/null; then
+        ext_backup "$f"
+        sed -i -E 's/^guest_ok=y/guest_ok=n/I' "$f"
+        ext_change "samba2" "$f" "disabled guest_ok on Samba usershare"
+      fi
+    done
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX2 Entry Points (invoked right after sec_ext_aggressive / sec_ext_health)
+# ---------------------------------------------------------------------
+sec_ext2_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  if [ "${CPX_RAN:-no}" != "yes" ]; then
+    ask "Run Extension Pack v2 (CPX2: deep accounts/PAM, SSH, stealth persistence, mounts/GRUB, AppArmor, extra apps/services)?" "Y" || return 0
+    ext_init
+  fi
+  echo -e "\n${Y}=== Extension Pack v2 (CPX2): deep aggressive hardening ===${N}"
+  for step in ext2_accounts_pam_deep ext2_ssh_deep ext2_persistence_deep ext2_fs_mounts_perms ext2_network_kernel_mac ext2_services_apps_deep; do
+    declare -F "$step" >/dev/null 2>&1 || continue
+    "$step" || ext_fail "$step" "CPX2 step reported an error"
+  done
+  CPX2_RAN="yes"
+  log "[CPX2] deep hardening finished (cumulative ledger: $CPX_CHANGES changes, $CPX_TODOS todos, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext2_health() {
+  local out p2=0 f2=0
+  [ "${CPX2_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== Extension Pack v2 (CPX2) read-back verification ===${N}"
+  local prev_p="${CPX_HC_PASS:-0}" prev_f="${CPX_HC_FAIL:-0}"
+  if [ -f /etc/passwd ]; then
+    out=$(grep -E '^[+-]:' /etc/passwd /etc/shadow /etc/group /etc/gshadow 2>/dev/null | head -n 2 | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "CPX2 no legacy NIS +/- entries" PASS; else ext_hc "CPX2 no legacy NIS +/- entries" FAIL "$out"; fi
+  fi
+  if [ -f /etc/nsswitch.conf ]; then
+    out=$(grep -v '^[[:space:]]*#' /etc/nsswitch.conf | grep -E '\b(nis|nisplus|compat)\b' | head -n 2 | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "CPX2 nsswitch.conf free of NIS/compat" PASS; else ext_hc "CPX2 nsswitch.conf free of NIS/compat" FAIL "$out"; fi
+  fi
+  if [ -f /etc/pam.d/common-account ] && [ -f /etc/pam.d/common-auth ] && grep -q 'pam_faillock.so authfail' /etc/pam.d/common-auth; then
+    if grep -q 'pam_faillock.so' /etc/pam.d/common-account; then ext_hc "CPX2 pam_faillock active in common-account" PASS
+    else ext_hc "CPX2 pam_faillock active in common-account" FAIL "missing"; fi
+  fi
+  if [ -d /var/lib/systemd/linger ]; then
+    out=$(ls -A /var/lib/systemd/linger 2>/dev/null | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "CPX2 no systemd user linger persistence" PASS; else ext_hc "CPX2 no systemd user linger persistence" FAIL "$out"; fi
+  fi
+  if [ -e /proc/sys/net/ipv4/conf/all/arp_ignore ]; then
+    out=$(sysctl -n net.ipv4.conf.all.arp_ignore 2>/dev/null)
+    if [ "$out" = "1" ]; then ext_hc "CPX2 sysctl net.ipv4.conf.all.arp_ignore = 1" PASS; else ext_hc "CPX2 sysctl net.ipv4.conf.all.arp_ignore = 1" FAIL "got $out"; fi
+  fi
+  if [ -f /etc/default/grub ]; then
+    if grep -Eq 'audit=1' /etc/default/grub; then ext_hc "CPX2 GRUB includes audit=1" PASS; else ext_hc "CPX2 GRUB includes audit=1" FAIL "missing audit=1"; fi
+  fi
+  if [ -f /etc/bash.bashrc ]; then
+    if grep -Eq '^[[:space:]]*umask[[:space:]]+0?27' /etc/bash.bashrc; then ext_hc "CPX2 /etc/bash.bashrc enforces umask 027" PASS; else ext_hc "CPX2 /etc/bash.bashrc enforces umask 027" FAIL "missing"; fi
+  fi
+  p2=$((CPX_HC_PASS - prev_p))
+  f2=$((CPX_HC_FAIL - prev_f))
+  echo "  CPX2 Verification: $p2 passed, $f2 failed  (cumulative report: $CPX_HEALTH_REPORT)"
+  log "[CPX2] verification: $p2 passed, $f2 failed"
+  return 0
+}
+# ===================== END OF EXTENSION PACK V2 (CPX2) =====================
+
+# ===================== EXTENSION PACK V3 (CPX3) - ADDITIVE ULTRA-DEEP HARDENING =====================
+# Strictly additive companion to CPX/CPX2: binary-wrapper detection, PAM/NSS/startup dotfiles,
+# NetworkManager/proxy/NAT/routes, CUPS CVE-2024-47176, X11, browser manifests/NativeMessagingHosts,
+# VS Code tasks, spoofed ELFs, double extensions, archive peeking, orphan homes, extra services/pkgs,
+# NTP/journald/logrotate/STIG auditd, and a final attack-surface snapshot.
+# ==================================================================================================
+
+CPX3_RAN="no"
+CPX3_SURFACE="/var/log/cp-ext/cpx3-surface.txt"
+
+ext3_elf_magic() {
+  local f="$1" hdr=""
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  IFS= read -r -d '' -n 4 hdr < "$f" 2>/dev/null || true
+  [ "$hdr" = $'\x7fELF' ]
+}
+
+ext3_is_bad_archive_entry() {
+  local s="${1,,}"
+  [[ "$s" =~ (^|/)(nc|nc64|ncat|netcat|socat|mimikatz|rubeus|lazagne|xmrig|minerd|chisel|ngrok|frpc|frps|ligolo|linpeas|winpeas|pspy|pspy64|hydra|nmap|sqlmap|msfvenom)([._-][^/]*)?$ ]] && return 0
+  [[ "$s" =~ [.](jpe?g|png|gif|pdf|txt|docx?|mp[34])[.](sh|py|pl|exe|elf|bat|ps1|vbs|hta)$ ]] && return 0
+  return 1
+}
+
+ext3_dotfile_line_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in ""|"#"*|'"'*|";"*|"//"*) return 1 ;; esac
+  ext2_line_has_stealth "$lc" && return 0
+  [[ "${lc,,}" =~ (run-shell|exec[[:space:]]+sh|exec[[:space:]]+bash|always_set_home|http_proxy|https_proxy|all_proxy) ]] && \
+    [[ "${lc,,}" =~ (/tmp/|/var/tmp/|/dev/shm/|curl|wget|nc |netcat|socat|base64|127[.]0[.]0[.]1|localhost) ]] && return 0
+  return 1
+}
+
+ext3_proxy_line_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}" low
+  case "$lc" in ""|"#"*|"//"*) return 1 ;; esac
+  low="${lc,,}"
+  if [[ "$low" =~ ^[[:space:]]*(export[[:space:]]+)?(http|https|ftp|all)_proxy[[:space:]]*=[[:space:]]* ]]; then
+    if [[ "$low" =~ (127[.][0-9]|localhost|::1|0[.]0[.]0[.]0|file:) ]] && ! ext_tool_required "$lc"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------
+# CPX3-1: Replaced system binaries (shell wrappers), unpackaged NSS/PAM .so,
+#         boot/grub integrity, deep PAM checks, extra dotfiles & creds
+# ---------------------------------------------------------------------
+ext3_integrity_auth_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX3: binary wrappers, NSS/PAM .so, boot perms, extra dotfiles/secrets ---${N}"
+  local f d b h hdr real u line tmp
+
+  # 1) Detect script/wrapper backdoors impersonating compiled core system binaries.
+  for b in ls ps ss netstat lsof sudo su passwd ssh sshd find grep cat login crontab iptables ip6tables nft ufw systemctl top id whoami last lastlog who w stat chmod chown; do
+    for d in /bin /sbin /usr/bin /usr/sbin; do
+      f="$d/$b"
+      [ -L "$d" ] && continue
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      hdr=""
+      IFS= read -r -n 2 hdr < "$f" 2>/dev/null || true
+      if [ "$hdr" = "#!" ]; then
+        # Known legitimate wrapper scripts on Debian/Ubuntu/Mint: skip packaged ones unless suspicious.
+        if ext_pkg_owned "$f"; then
+          ext2_file_has_stealth "$f" && ext_todo "integrity3" "Packaged wrapper binary $f contains suspicious code - reinstall $(ext_pkg_owner "$f")!"
+        else
+          ext_todo "integrity3" "UNPACKAGED shell wrapper replacing system command $f - inspect and reinstall package!"
+        fi
+      fi
+    done
+  done
+
+  # 2) Unpackaged shared objects in PAM/NSS security library directories (backdoor auth/user hiding!).
+  for d in /lib/security /lib64/security /usr/lib/security /lib/*/security /usr/lib/*/security; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      ext_pkg_owned "$f" && continue
+      ext6_rogue_pam_module "$f" || ext_todo "integrity3" "PAM module that no package installed: $f"
+    done 3< <(find "$d" -maxdepth 1 -type f -name '*.so*' ! -name '*.cpbak' -print0 2>/dev/null)
+  done
+  for d in /lib /lib64 /usr/lib /lib/*-linux-gnu /usr/lib/*-linux-gnu; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      ext_pkg_owned "$f" && continue
+      ext6_rogue_nss_lib "$f" || ext_todo "integrity3" "Name-lookup library that no package installed (can hide users): $f"
+    done 3< <(find "$d" -maxdepth 1 -type f -name 'libnss_*.so*' -print0 2>/dev/null)
+  done
+
+  # 3) /boot & /etc/grub.d permissions + direct menuentry tamper scan inside grub.cfg.
+  for f in /boot/vmlinuz* /boot/initrd.img* /boot/System.map*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 644 "$f" root:root
+  done
+  [ -d /etc/grub.d ] && ext_tighten 755 /etc/grub.d root:root
+  for f in /etc/grub.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    chmod o-w -- "$f" 2>/dev/null || true
+    ext2_file_has_stealth "$f" && ext_todo "grub3" "Suspicious code inside GRUB script $f"
+  done
+  if [ -f /boot/grub/grub.cfg ]; then
+    line=$(grep -niE '(init=/(usr/)?bin/(ba|da|z)?sh|rd[.]break|systemd[.]unit=(rescue|emergency)|nokaslr|mitigations=off|apparmor=0|selinux=0)' /boot/grub/grub.cfg 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "grub3" "Dangerous kernel args still present in /boot/grub/grub.cfg: ${line:0:220}"
+  fi
+
+  # 4) Extra PAM checks: pam_rootok in non-su services, pam_umask in common-session, /etc/nologin, faillock dir.
+  for f in /etc/pam.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    b="${f##*/}"
+    case "$b" in su|su-l|chfn|chsh|runuser|runuser-l|*.cpbak|*.bak|*.dpkg-*|*.cpx*|*~) continue ;; esac
+    if grep -Eq '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_rootok[.]so' "$f" 2>/dev/null; then
+      ext_todo "pam3" "Unusual 'pam_rootok.so sufficient' in $f - verify legitimate"
+    fi
+  done
+  if [ -f /etc/pam.d/common-session ] && ! grep -Eq '^[[:space:]]*session[[:space:]]+.*pam_umask[.]so' /etc/pam.d/common-session; then
+    ext_backup /etc/pam.d/common-session
+    ext_append_line /etc/pam.d/common-session "session optional pam_umask.so umask=027"
+    ext_change "pam3" "/etc/pam.d/common-session" "added pam_umask.so umask=027"
+  fi
+  for f in /etc/pam.d/login /etc/pam.d/sshd; do
+    [ -f "$f" ] && ! grep -Eq 'pam_nologin[.]so' "$f" 2>/dev/null && ext_todo "pam3" "$f is missing pam_nologin.so"
+  done
+  [ -f /var/log/faillog ] && ext_tighten 600 /var/log/faillog root:root
+  [ -f /var/log/tallylog ] && ext_tighten 600 /var/log/tallylog root:root
+  [ -d /run/faillock ] && ext_tighten 755 /run/faillock root:root
+
+  # 5) Check /etc/csh.cshrc, fish, inputrc, tmux.conf, screenrc, npmrc + user credential/secret files.
+  for f in /etc/csh.cshrc /etc/csh.login /etc/fish/config.fish /etc/inputrc /etc/tmux.conf /etc/screenrc /etc/npmrc; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_comment_lines "$f" "persistence3" ext3_dotfile_line_bad || true
+  done
+  while IFS= read -r h <&4; do
+    for f in "$h/.inputrc" "$h/.tmux.conf" "$h/.screenrc" "$h/.npmrc" "$h/.config/fish/config.fish"; do
+      [ -f "$f" ] && [ ! -L "$f" ] && ext_comment_lines "$f" "persistence3" ext3_dotfile_line_bad || true
+    done
+    # Tighten & flag plaintext developer/cloud credential stores.
+    for f in "$h/.aws/credentials" "$h/.kube/config" "$h/.docker/config.json" "$h/.config/gh/hosts.yml" "$h/.git-credentials" "$h/.pypirc" "$h/.netrc"; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      ext_tighten 600 "$f"
+      ext_note "secrets3" "Credential file present (permissions tightened): $f"
+    done
+    # Check unencrypted SSH private keys (report-only).
+    if command -v ssh-keygen >/dev/null 2>&1 && [ -d "$h/.ssh" ]; then
+      for f in "$h"/.ssh/id_rsa "$h"/.ssh/id_ecdsa "$h"/.ssh/id_ed25519 "$h"/.ssh/id_dsa; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        if ssh-keygen -y -P "" -f "$f" >/dev/null 2>&1; then
+          ext_note "ssh3" "SSH private key without a passphrase: $f"
+        fi
+      done
+    fi
+  done 4< <(ext_homes)
+
+  # 6) Check /etc/cron* for non-root-owned scripts & systemd timers/sockets/drop-in privileges.
+  for d in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      [ "$(stat -c %u -- "$f" 2>/dev/null)" = "0" ] && continue
+      ext_line_is_malicious "$f" && ext_may_destroy && ext_quarantine "$f" "cron file owned by a normal user with backdoor content" && continue
+      chown root:root -- "$f" 2>/dev/null && chmod go-w -- "$f" 2>/dev/null && ext_change "cron3" "$f" "owner set to root" "a normal user could change a job that runs as root"
+    done 3< <(find "$d" -maxdepth 1 -type f ! -name '.placeholder' -print0 2>/dev/null)
+  done
+  for f in /etc/systemd/system/*.timer /etc/systemd/system/*.socket /etc/systemd/system/*.path; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ext_pkg_owned "$f" && continue
+    b="${f##*/}"
+    case "${b,,}" in cp-*|cpx*|*cyberpatriot*|ccs*) continue ;; esac
+    if systemctl is-enabled --quiet "$b" 2>/dev/null || systemctl is-active --quiet "$b" 2>/dev/null; then
+      case "${b,,}" in *vmware*|*vbox*|snap*|mint*|ubuntu*) continue ;; esac
+      ext_tool_required "$b" && continue
+      if ext_may_destroy && ext_svc_off "$b" "timer/socket/path unit that no package installed"; then
+        ext_note "systemd3" "Switched off $b ($f); turn it on again if the README asks for it"
+      else
+        ext_todo "systemd3" "Enabled unpackaged systemd unit $b ($f) - verify README requires it"
+      fi
+    fi
+  done
+  for f in /etc/systemd/system/*.d/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ext_pkg_owned "$f" && continue
+    if grep -Eiq '^[[:space:]]*(AmbientCapabilities|CapabilityBoundingSet|User=root)' "$f" 2>/dev/null; then
+      ext_todo "systemd3" "Unpackaged systemd drop-in escalates user/capabilities: $f"
+    fi
+  done
+
+  # 7) Orphaned /home/* directories with no matching passwd entry.
+  for d in /home/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    b="${d##*/}"
+    case "$b" in lost+found|ftp|samba|shared) continue ;; esac
+    if ! getent passwd "$b" >/dev/null 2>&1 && ! awk -F: -v h="$d" '$6 == h { f = 1 } END { exit !f }' /etc/passwd 2>/dev/null; then
+      ext_todo "accounts3" "Orphaned home directory (no user in /etc/passwd): $d"
+    fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX3-2: NetworkManager, rogue proxies/NAT/routes, /etc/host.conf,
+#         DoT/DNSSEC, CUPS CVE-2024-47176, X11 TCP, desktop lockers
+# ---------------------------------------------------------------------
+ext3_network_desktop_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX3: NetworkManager, proxies, NAT/routes, host.conf, CUPS RCE, X11, desktop lockers ---${N}"
+  local f d line tmp nm
+
+  # 1) NetworkManager connection profiles (perms 600, cleartext PSKs, rogue DNS/proxies).
+  if [ -d /etc/NetworkManager/system-connections ]; then
+    for f in /etc/NetworkManager/system-connections/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      ext_tighten 600 "$f" root:root
+      if grep -Eiq '^(pac-url=|pac-script=)' "$f" 2>/dev/null; then
+        ext_todo "network3" "Network connection uses an automatic proxy script - remove it unless the README asks for it: $f"
+      fi
+    done
+  fi
+
+  # 2) Rogue HTTP/HTTPS/ALL proxies in system env/wget/apt configs.
+  for f in /etc/environment /etc/profile /etc/wgetrc /etc/apt/apt.conf /etc/apt/apt.conf.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in *.dpkg-*|*.bak|*.cpx*) continue ;; esac
+    case "$f" in
+      /etc/profile) ext_shell_comment "$f" "proxy3" ext3_proxy_line_bad || true ;;
+      *) ext_comment_lines "$f" "proxy3" ext3_proxy_line_bad || true ;;
+    esac
+  done
+
+  # 3) iptables / ip6tables NAT redirects & direct rules outside UFW chains.
+  for nm in iptables ip6tables; do
+    command -v "$nm" >/dev/null 2>&1 || continue
+    line=$("$nm" -t nat -S 2>/dev/null | grep -E 'REDIRECT|DNAT|MASQUERADE' | grep -vE 'DOCKER|CNI|LIBVIRT|KUBE' | head -n 6 | tr '\n' ' ')
+    if [ -n "$line" ]; then ext6_nat_redirects "$nm" || ext_todo "firewall3" "$nm NAT/port-redirect rules present (verify no backdoor redirect): ${line:0:240}"; fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+      line=$("$nm" -S INPUT 2>/dev/null | grep -E '^-A INPUT .* -j ACCEPT' | grep -vE 'ufw-|-i lo' | head -n 5 | tr '\n' ' ')
+      [ -n "$line" ] && ext_todo "firewall3" "$nm direct INPUT ACCEPT rule outside UFW: ${line:0:220}"
+    fi
+  done
+
+  # 4) /etc/host.conf anti-spoofing + hostname/hosts consistency + systemd-resolved opportunistic DoT.
+  f=/etc/host.conf
+  if [ -f "$f" ]; then
+    # Newer systems no longer know these two words and print an error on every lookup, so test each one.
+    for line in "nospoof on" "order hosts,bind"; do
+      grep -Eq "^[[:space:]]*${line%% *}[[:space:]]" "$f" && continue
+      ext_backup "$f"
+      tmp=$(cat "$f")
+      ext_append_line "$f" "$line"
+      if getent hosts localhost 2>&1 >/dev/null | grep -q 'host[.]conf'; then
+        printf '%s\n' "$tmp" > "$f"
+      else
+        ext_change "network3" "$f" "added $line"
+      fi
+    done
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    line=$(ip route show 2>/dev/null | grep -vE '^(default|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|docker|br-|virbr)' | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "network3" "Non-standard static route(s) present: ${line:0:220}"
+  fi
+
+  # 5) CUPS CVE-2024-47176/47177 defense (cups-browsed.conf & unit).
+  if [ -f /etc/cups/cups-browsed.conf ]; then
+    ext_kv /etc/cups/cups-browsed.conf BrowseRemoteProtocols none " " cups3 || true
+    ext_kv /etc/cups/cups-browsed.conf BrowseProtocols none " " cups3 || true
+    if [ "${REQ_PRINTING:-no}" != "yes" ]; then
+      ext_svc_off cups-browsed.service "CUPS browsing daemon (CVE-2024-47176 risk) not required" mask || true
+    else
+      systemctl is-active --quiet cups-browsed 2>/dev/null && systemctl restart cups-browsed >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # 6) X11 server TCP listening hardening + unwanted autostart entries.
+  f=/etc/X11/xinit/xserverrc
+  if [ -f "$f" ] && ! grep -q -- '-nolisten tcp' "$f"; then
+    ext_backup "$f"
+    sed -i -E 's|(exec[[:space:]]+/usr/bin/X[[:space:]]+[^#]*)|\1 -nolisten tcp|' "$f"
+    ext_change "x11_3" "$f" "added -nolisten tcp to X server"
+  fi
+  if command -v ss >/dev/null 2>&1 && ss -Htln 2>/dev/null | grep -Eq ':(600[0-9]|601[0-9])[[:space:]]'; then
+    ext_todo "x11_3" "X11 TCP port 6000+ is listening - disable remote X11 TCP!"
+  fi
+  for f in /etc/xdg/autostart/*vino*.desktop /etc/xdg/autostart/*x11vnc*.desktop /etc/xdg/autostart/*anydesk*.desktop /etc/xdg/autostart/*teamviewer*.desktop /etc/xdg/autostart/*rustdesk*.desktop /etc/xdg/autostart/*warpinator*.desktop /etc/xdg/autostart/*syncthing*.desktop /etc/xdg/autostart/*transmission*.desktop; do
+    [ -f "$f" ] || continue
+    ext_tool_required "${f##*/}" && continue
+    if [ "${REQ_REMOTE_ACCESS:-no}" = "yes" ] && [[ "${f##*/}" =~ (vino|x11vnc|anydesk|teamviewer|rustdesk) ]]; then continue; fi
+    if ext_may_destroy; then ext_quarantine "$f" "unwanted remote/sharing/P2P global autostart entry"
+    else ext_todo "desktop3" "Unwanted global autostart entry: $f"; fi
+  done
+
+  # 7) Cinnamon / MATE / XFCE screen lock & automount (Mint & non-GNOME desktops).
+  if command -v dconf >/dev/null 2>&1 && [ -d /etc/dconf/db/local.d ]; then
+    if ls /usr/share/glib-2.0/schemas 2>/dev/null | grep -q 'org[.]cinnamon[.]desktop[.]screensaver'; then
+      f=/etc/dconf/db/local.d/99-cpx3-cinnamon
+      if [ ! -f "$f" ]; then
+        cat > "$f" <<'CPX3CIN'
+[org/cinnamon/desktop/session]
+idle-delay=uint32 300
+[org/cinnamon/desktop/screensaver]
+lock-enabled=true
+lock-delay=uint32 0
+[org/cinnamon/desktop/media-handling]
+automount=false
+automount-open=false
+autorun-never=true
+CPX3CIN
+        chmod 644 "$f" 2>/dev/null
+        (umask 022; dconf update) >/dev/null 2>&1 && ext_change "desktop3" "$f" "enforced Cinnamon 5-min lock and disabled media autorun/automount"
+      fi
+    fi
+    if ls /usr/share/glib-2.0/schemas 2>/dev/null | grep -q 'org[.]mate[.]screensaver'; then
+      f=/etc/dconf/db/local.d/99-cpx3-mate
+      if [ ! -f "$f" ]; then
+        printf '[org/mate/screensaver]\nlock-enabled=true\nidle-activation-enabled=true\n[org/mate/media-handling]\nautomount=false\nautomount-open=false\nautorun-never=true\n' > "$f"
+        chmod 644 "$f" 2>/dev/null
+        (umask 022; dconf update) >/dev/null 2>&1 && ext_change "desktop3" "$f" "enforced MATE screen lock and disabled media autorun"
+      fi
+    fi
+  fi
+  if [ -f /etc/usbguard/rules.conf ]; then
+    ext_tighten 600 /etc/usbguard/rules.conf root:root
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX3-3: Deep Web/FTP/Samba/SSH/NTP/Journald/Logrotate/Auditd/Updates
+# ---------------------------------------------------------------------
+ext3_services_logging_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX3: deep Apache/Nginx/webroots/FTP/Samba/SSH/NTP/journald/logrotate/auditd ---${N}"
+  local f d h ch line tmp
+
+  # 1) Apache extra hardening (disable CGI/include, AllowOverride None conf, timeouts, HSTS note).
+  if command -v apache2ctl >/dev/null 2>&1 && [ -d /etc/apache2 ]; then
+    for ch in cgi cgid include; do
+      if [ -e "/etc/apache2/mods-enabled/$ch.load" ] && ! ext_word_in "$ch" "${REQUIRED_SOFTWARE:-} ${KEEP_SERVICES:-}"; then
+        if ext6_web_uses_cgi "$ch"; then ext_note "apache3" "mod_$ch kept: the web site has files that need it"; continue; fi
+        a2dismod -q -f "$ch" >/dev/null 2>&1 && ext_change "apache3" "mod_$ch" "disabled unnecessary Apache module"
+      fi
+    done
+    f=/etc/apache2/conf-available/cpx3-hardening.conf
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX3AP'
+# CPX3 extra Apache hardening
+Timeout 60
+KeepAliveTimeout 5
+MaxKeepAliveRequests 100
+LimitRequestBody 10485760
+<IfModule mod_ssl.c>
+  SSLHonorCipherOrder on
+  SSLSessionTickets off
+</IfModule>
+CPX3AP
+      chmod 644 "$f" 2>/dev/null
+      a2enconf -q cpx3-hardening >/dev/null 2>&1 || true
+      if apache2ctl configtest >/dev/null 2>&1; then
+        ext_change "apache3" "$f" "applied Apache timeouts, body limit, and SSL order"
+        systemctl is-active --quiet apache2 2>/dev/null && systemctl reload apache2 >/dev/null 2>&1 || true
+      else
+        a2disconf -q cpx3-hardening >/dev/null 2>&1 || true
+        rm -f "$f"
+      fi
+    fi
+  fi
+
+  # 2) Nginx extra hardening (body size, SSL session tickets, alias traversal audit).
+  if [ -d /etc/nginx/conf.d ] && command -v nginx >/dev/null 2>&1; then
+    f=/etc/nginx/conf.d/99-cpx3-limits.conf
+    if [ ! -f "$f" ]; then
+      printf 'client_max_body_size 10m;\nssl_prefer_server_ciphers on;\nssl_session_tickets off;\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      if nginx -t >/dev/null 2>&1; then
+        ext_change "nginx3" "$f" "applied Nginx body size and TLS ticket hardening"
+        systemctl is-active --quiet nginx 2>/dev/null && systemctl reload nginx >/dev/null 2>&1 || true
+      else
+        rm -f "$f"
+      fi
+    fi
+    line=$(grep -RniE '^[[:space:]]*alias[[:space:]]+[^;]+[^/];' /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "nginx3" "Check Nginx 'alias' missing trailing slash (path traversal risk): ${line:0:200}"
+  fi
+
+  # 3) Deep webroot sweep: exposed secrets (.git/config, .env, SQLite DBs, phpMyAdmin/adminer, CGI shells).
+  while IFS= read -r d <&4; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      ext_pkg_owned "$f" && continue
+      ext6_web_secret "$f" && continue
+      ext_todo "web3" "Database or secret file inside the web site - move it out of the web folder: $f"
+    done 3< <(find -H "$d" -xdev -maxdepth 8 -type f \( -name '.env' -o -name 'config.php' -o -name 'settings.py' -o -name 'database.yml' -o -name 'application.properties' -o -name 'id_rsa' -o -name '*.pem' -o -name '*.pfx' -o -name '*.kdbx' -o -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' -o -iname 'adminer*.php' \) -print0 2>/dev/null)
+    while IFS= read -r -d '' f <&3; do
+      ext_pkg_owned "$f" && continue
+      if ext2_file_has_stealth "$f"; then
+        if ext_may_destroy; then ext_quarantine "$f" "suspicious CGI/script web shell in webroot"
+        else ext_todo "web3" "Suspicious script in webroot: $f"; fi
+      fi
+    done 3< <(find -H "$d" -xdev -maxdepth 8 -type f \( -iname '*.cgi' -o -iname '*.pl' -o -iname '*.py' -o -iname '*.rb' -o -iname '*.sh' \) -size -1024k -print0 2>/dev/null)
+    [ -d "$d/.git" ] && ext_tighten 700 "$d/.git" root:root
+  done 4< <(ext_webroots)
+
+  # 4) vsftpd & ProFTPD extra hardening.
+  f=/etc/vsftpd.conf
+  if [ -f "$f" ] && [ "${TRAINING_ROUND2:-no}" != "yes" ]; then
+    ch=0
+    ext_kv "$f" ftpd_banner "Authorized access only." "=" ftp3 && ch=1 || true
+    ext_kv "$f" idle_session_timeout 300 "=" ftp3 && ch=1 || true
+    ext_kv "$f" data_connection_timeout 120 "=" ftp3 && ch=1 || true
+    ext_kv "$f" max_clients 50 "=" ftp3 && ch=1 || true
+    ext_kv "$f" max_per_ip 5 "=" ftp3 && ch=1 || true
+    ext_kv "$f" ssl_ciphers HIGH "=" ftp3 && ch=1 || true
+    [ "$ch" -eq 1 ] && ext_restart_or_restore vsftpd "$f" || true
+  fi
+  if [ -f /etc/proftpd/proftpd.conf ] && command -v proftpd >/dev/null 2>&1; then
+    ch=0
+    ext_kv /etc/proftpd/proftpd.conf UseReverseDNS off " " ftp3 && ch=1 || true
+    ext_kv /etc/proftpd/proftpd.conf IdentLookups off " " ftp3 && ch=1 || true
+    if [ "$ch" -eq 1 ]; then
+      proftpd -t -c /etc/proftpd/proftpd.conf >/dev/null 2>&1 || ext_restore /etc/proftpd/proftpd.conf
+      ext_restart_or_restore proftpd /etc/proftpd/proftpd.conf || true
+    fi
+  fi
+
+  # 5) Samba extra hardening (SMB encryption, follow symlinks off, root-forcing audit).
+  f=/etc/samba/smb.conf
+  if [ -f "$f" ]; then
+    ch=0
+    if [ "${SAMBA_GUEST_OK:-no}" = "yes" ]; then line=desired; else line=required; fi
+    ext_ini_set "$f" global "smb encrypt" "$line" samba3 && ch=1 || true
+    ext_ini_set "$f" global "follow symlinks" no samba3 && ch=1 || true
+    ext_ini_set "$f" global "unix extensions" no samba3 && ch=1 || true
+    line=$(grep -niE '^[[:space:]]*(force[[:space:]]+(user|group)[[:space:]]*=[[:space:]]*root|admin[[:space:]]+users[[:space:]]*=|include[[:space:]]*=[[:space:]]*(/tmp|/home|/dev/shm))' "$f" 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "samba3" "Dangerous Samba option(s) in $f: ${line:0:220}"
+    if [ "$ch" -eq 1 ]; then
+      if command -v testparm >/dev/null 2>&1 && ! testparm -s "$f" >/dev/null 2>&1; then
+        ext_restore "$f"
+        ext_fail "samba3" "testparm rejected CPX3 smb.conf changes; restored"
+      else
+        ext_restart_or_restore smbd "$f" || true
+      fi
+    fi
+  fi
+
+  # 6) NTP (ntpd) hardening (block monlist amplification).
+  f=/etc/ntp.conf
+  if [ -f "$f" ]; then
+    ch=0
+    if ! grep -Eq '^[[:space:]]*disable[[:space:]]+monitor' "$f"; then ext_backup "$f"; ext_append_line "$f" "disable monitor"; ch=1; fi
+    if ! grep -Eq '^[[:space:]]*restrict[[:space:]]+default[[:space:]]+kod[[:space:]]+nomodify[[:space:]]+notrap[[:space:]]+nopeer[[:space:]]+noquery' "$f"; then
+      ext_backup "$f"; ext_append_line "$f" "restrict default kod nomodify notrap nopeer noquery"; ch=1
+    fi
+    if ! grep -Eq '^[[:space:]]*restrict[[:space:]]+-6[[:space:]]+default[[:space:]]+kod[[:space:]]+nomodify[[:space:]]+notrap[[:space:]]+nopeer[[:space:]]+noquery' "$f"; then
+      ext_backup "$f"; ext_append_line "$f" "restrict -6 default kod nomodify notrap nopeer noquery"; ch=1
+    fi
+    [ "$ch" -eq 1 ] && { ext_change "time3" "$f" "hardened ntpd (disable monitor + strict restrict)"; ext_restart_or_restore ntp "$f" || true; }
+  fi
+
+  # 7) journald persistence + compression + retention, rsyslog cron logging, logrotate retention.
+  if [ -d /etc/systemd ]; then
+    mkdir -p /etc/systemd/journald.conf.d 2>/dev/null
+    f=/etc/systemd/journald.conf.d/99-cpx3.conf
+    if [ ! -f "$f" ]; then
+      printf '[Journal]\nStorage=persistent\nCompress=yes\nSystemMaxUse=500M\nMaxRetentionSec=1month\nForwardToSyslog=yes\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      systemctl is-active --quiet systemd-journald 2>/dev/null && systemctl restart systemd-journald >/dev/null 2>&1 || true
+      ext_change "logging3" "$f" "configured persistent, compressed, retained journald logging"
+    fi
+  fi
+  if [ -f /etc/rsyslog.d/50-default.conf ] && grep -Eq '^[[:space:]]*#cron\.\*' /etc/rsyslog.d/50-default.conf; then
+    ext_backup /etc/rsyslog.d/50-default.conf
+    sed -i -E 's/^[[:space:]]*#(cron\.\*)/\1/' /etc/rsyslog.d/50-default.conf
+    if command -v rsyslogd >/dev/null 2>&1 && rsyslogd -N1 >/dev/null 2>&1; then
+      systemctl restart rsyslog >/dev/null 2>&1 || true
+      ext_change "logging3" "/etc/rsyslog.d/50-default.conf" "enabled cron.* logging"
+    else
+      ext_restore /etc/rsyslog.d/50-default.conf
+    fi
+  fi
+  if [ -f /etc/logrotate.conf ] && ! grep -Eq '^[[:space:]]*compress([[:space:]]|$)' /etc/logrotate.conf; then
+    ext_backup /etc/logrotate.conf
+    ext_append_line /etc/logrotate.conf "compress"
+    ext_change "logging3" "/etc/logrotate.conf" "enabled log compression"
+  fi
+
+  # 8) Extra STIG auditd rules (validated individually via auditctl before writing).
+  if command -v auditctl >/dev/null 2>&1 && systemctl is-active --quiet auditd 2>/dev/null; then
+    case "$(auditctl -s 2>/dev/null)" in
+      *"enabled 2"*) ;;
+      *)
+        f=/etc/audit/rules.d/65-cpx3.rules
+        if [ ! -f "$f" ]; then
+          tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+          if [ -n "$tmp" ]; then
+            for line in \
+              "-w /etc/audit/ -p wa -k cpx3_auditcfg" \
+              "-w /var/log/audit/ -p wa -k cpx3_auditlog" \
+              "-w /etc/dbus-1/ -p wa -k cpx3_dbus" \
+              "-w /etc/polkit-1/ -p wa -k cpx3_polkit" \
+              "-w /etc/sysctl.conf -p wa -k cpx3_sysctl" \
+              "-w /etc/sysctl.d/ -p wa -k cpx3_sysctl" \
+              "-w /etc/resolv.conf -p wa -k cpx3_dns" \
+              "-w /etc/ssh/ssh_config -p wa -k cpx3_sshc" \
+              "-w /etc/systemd/user/ -p wa -k cpx3_sysd_user" \
+              "-w /sbin/insmod -p x -k cpx3_kmod" \
+              "-w /sbin/rmmod -p x -k cpx3_kmod" \
+              "-w /sbin/modprobe -p x -k cpx3_kmod"; do
+              read -ra _p <<< "$line"
+              [ -e "${_p[1]}" ] || continue
+              if auditctl "${_p[@]}" >/dev/null 2>&1; then printf '%s\n' "$line" >> "$tmp"; fi
+            done
+            if [ -s "$tmp" ]; then
+              mkdir -p /etc/audit/rules.d 2>/dev/null
+              cat "$tmp" > "$f"
+              chmod 640 "$f" 2>/dev/null
+              ext_change "audit3" "$f" "added extra STIG auditd rules"
+            fi
+            rm -f "$tmp"
+          fi
+        fi ;;
+    esac
+  fi
+
+  # 9) Updates hygiene: reboot-required flag, dpkg --audit, unattended-upgrades cleanup flags.
+  [ -f /var/run/reboot-required ] && ext_note "updates3" "A restart is needed to finish the updates"
+  if command -v dpkg >/dev/null 2>&1; then
+    line=$(dpkg --audit 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "updates3" "dpkg --audit reported broken/unconfigured packages: ${line:0:200}"
+  fi
+  if [ -f /etc/apt/apt.conf.d/20auto-upgrades ]; then
+    ext_kv /etc/apt/apt.conf.d/20auto-upgrades 'APT::Periodic::AutocleanInterval' '"7";' " " apt3 || true
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX3-4: Browser manifests/NativeMessagingHosts, VS Code tasks,
+#         spoofed ELFs, double extensions, torrents/ROMs, archive peek,
+#         extra tunnel/proxy packages, final attack-surface snapshot
+# ---------------------------------------------------------------------
+ext3_files_browsers_surface() {
+  echo -e "\n${CPX_CYAN}--- CPX3: browser manifests, NativeMessagingHosts, spoofed ELFs, archive peek, extra pkgs, snapshot ---${N}"
+  local f d h p s b line
+
+  # 1) Extra proxy/tunnel/exfil packages (only when not required by README).
+  local extra3="rclone megatools s3cmd syncthing tinyproxy 3proxy dante-server cntlm polipo shadowsocks-libev dropbear darkhttpd thttpd webfs gotty ncftp lftp ghidra"
+  local -A inst3=()
+  while IFS= read -r p; do [ -n "$p" ] && inst3[$p]=1; done < <(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}')
+  for p in $extra3; do
+    [ -n "${inst3[$p]+x}" ] || continue
+    ext_word_in "$p" "${REQUIRED_SOFTWARE:-} ${KEEP_SERVICES:-}" && continue
+    case "$p" in
+      tinyproxy|3proxy|dante-server|cntlm|polipo) [ "${REQ_PROXY:-no}" = "yes" ] && continue ;;
+      darkhttpd|thttpd|webfs) [ "${REQ_WEB:-no}" = "yes" ] && continue ;;
+    esac
+    ext_purge_pkg "$p" || true
+  done
+
+  # 2) Chrome/Chromium/Brave/Edge NativeMessagingHosts & risky extension manifest audit + VS Code tasks.
+  for d in /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts /etc/opt/edge/native-messaging-hosts /etc/brave/native-messaging-hosts; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.json; do
+      [ -f "$f" ] && ! ext_pkg_owned "$f" && ext_todo "browser3" "Unpackaged browser NativeMessagingHost: $f"
+    done
+  done
+  while IFS= read -r h <&4; do
+    if command -v python3 >/dev/null 2>&1; then
+      while IFS= read -r -d '' f <&3; do
+        line=$(python3 -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(0)
+perms=set(str(x) for x in d.get("permissions",[])+d.get("host_permissions",[]))
+risky=sorted(x for x in perms if x in ("<all_urls>","*://*/*","http://*/*","https://*/*","cookies","webRequestBlocking","debugger","proxy","nativeMessaging"))
+if risky:
+    print(d.get("name","?"), "->", ", ".join(risky))' "$f" 2>/dev/null)
+        [ -n "$line" ] && ext_todo "browser3" "High-privilege browser extension ($f): ${line:0:180}"
+      done 3< <(find "$h/.config/google-chrome" "$h/.config/chromium" "$h/.config/BraveSoftware/Brave-Browser" "$h/.config/microsoft-edge" -maxdepth 6 -type f -name 'manifest.json' -path '*/Extensions/*' -print0 2>/dev/null)
+    fi
+    while IFS= read -r -d '' f <&3; do
+      if grep -Eqi '"runOn"[[:space:]]*:[[:space:]]*"folderOpen"' "$f" 2>/dev/null; then
+        ext_todo "persistence3" "VS Code auto-run task (runOn folderOpen): $f"
+      fi
+    done 3< <(find "$h" -xdev -maxdepth 5 -type f -path '*/.vscode/tasks.json' -print0 2>/dev/null)
+  done 4< <(ext_homes)
+
+  # 3) Spoofed ELF binaries, double-extension tricks, .torrent/extra media, ROM/VM disks, archive peek.
+  local -a scan_dirs=(/tmp /var/tmp /dev/shm /var/www /srv/www /opt)
+  while IFS= read -r h <&4; do
+    for s in Desktop Downloads Documents Pictures Music Videos; do
+      [ -d "$h/$s" ] && scan_dirs+=("$h/$s")
+    done
+  done 4< <(ext_homes)
+  for d in "${scan_dirs[@]}"; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      ext_protected_path "$f" && continue
+      ext_pkg_owned "$f" && continue
+      b="${f##*/}"
+      b="${b,,}"
+      case "$b" in
+        *.jpg|*.jpeg|*.png|*.gif|*.bmp|*.ico|*.pdf|*.txt|*.doc|*.docx|*.mp3|*.mp4|*.wav|*.log|*.csv)
+          if ext3_elf_magic "$f"; then
+            if ext_may_destroy; then ext_quarantine "$f" "spoofed ELF executable disguised as non-executable ($b)"
+            else ext_todo "files3" "Spoofed ELF executable: $f"; fi
+          fi ;;
+        *.pdf.sh|*.docx.sh|*.txt.sh|*.jpg.sh|*.png.sh|*.pdf.py|*.txt.py|*.jpg.py|*.doc.exe|*.pdf.exe|*.jpg.elf|*.txt.elf)
+          if ext_may_destroy; then ext_quarantine "$f" "suspicious double-extension file ($b)"
+          else ext_todo "files3" "Suspicious double-extension file: $f"; fi ;;
+        *.torrent|*.opus|*.m2ts|*.vob|*.asf|*.rm|*.rmvb|*.divx|*.f4v|*.ac3|*.dts|*.amr|*.ape|*.wv|*.mka)
+          if ext_may_destroy; then ext_quarantine "$f" "prohibited extra media/torrent file"
+          else ext_todo "files3" "Extra media/torrent file: $f"; fi ;;
+        *.nes|*.sfc|*.smc|*.gba|*.gb|*.gbc|*.n64|*.z64|*.nds)
+          if ext_may_destroy; then ext_quarantine "$f" "game ROM"
+          else ext_todo "files3" "Game ROM: $f"; fi ;;
+        *.ova|*.ovf|*.qcow2|*.vmdk|*.vdi)
+          ext_todo "files3" "VM disk image (review against README): $f" ;;
+        *.zip)
+          if command -v unzip >/dev/null 2>&1 && [ "$(stat -c %s -- "$f" 2>/dev/null || echo 0)" -lt 104857600 ]; then
+            while IFS= read -r line <&5; do
+              if ext3_is_bad_archive_entry "$line"; then
+                ext_todo "files3" "ZIP archive $f contains risky entry: $line"
+                break
+              fi
+            done 5< <(unzip -Z1 -- "$f" 2>/dev/null | head -n 500)
+          fi ;;
+        *.tar|*.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz2)
+          if command -v tar >/dev/null 2>&1 && [ "$(stat -c %s -- "$f" 2>/dev/null || echo 0)" -lt 104857600 ]; then
+            while IFS= read -r line <&5; do
+              if ext3_is_bad_archive_entry "$line"; then
+                ext_todo "files3" "TAR archive $f contains risky entry: $line"
+                break
+              fi
+            done 5< <(tar -tf "$f" 2>/dev/null | head -n 500)
+          fi ;;
+      esac
+    done 3< <(find "$d" -xdev -maxdepth 5 -type f -print0 2>/dev/null)
+  done
+
+  # 4) Final attack-surface snapshot for rapid team review before round ends.
+  mkdir -p /var/log/cp-ext 2>/dev/null || true
+  {
+    echo "=== CPX3 Attack-Surface Snapshot ($(date '+%F %T')) ==="
+    echo "--- Listening TCP/UDP Ports ---"
+    command -v ss >/dev/null 2>&1 && ss -tulnp 2>/dev/null || true
+    echo "--- Human Accounts (UID >= 1000) ---"
+    awk -F: '$3 >= 1000 && $3 < 65534 {print $1 ":" $3 ":" $6 ":" $7}' /etc/passwd 2>/dev/null || true
+    echo "--- Active sudoers Rules ---"
+    grep -rhsE '^[[:space:]]*[^#%@]' /etc/sudoers /etc/sudoers.d 2>/dev/null || true
+    echo "--- Enabled Systemd Units (service/socket/timer) ---"
+    command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --state=enabled --no-pager 2>/dev/null | grep -E '\.(service|socket|timer)' || true
+    echo "--- Kernel Taint ---"
+    cat /proc/sys/kernel/tainted 2>/dev/null || true
+    echo "--- Reboot Required ---"
+    [ -f /var/run/reboot-required ] && echo "YES" || echo "NO"
+  } > "$CPX3_SURFACE" 2>/dev/null || true
+  chmod 600 "$CPX3_SURFACE" 2>/dev/null || true
+  log "[CPX3] attack-surface snapshot saved to $CPX3_SURFACE"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX3 Entry Points
+# ---------------------------------------------------------------------
+sec_ext3_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  if [ "${CPX_RAN:-no}" != "yes" ] && [ "${CPX2_RAN:-no}" != "yes" ]; then
+    ask "Run Extension Pack v3 (CPX3: binary wrappers, NSS/PAM .so, NetworkManager/NAT/CUPS/X11, browser manifests, spoofed ELFs, archive peek, snapshot)?" "Y" || return 0
+    ext_init
+  fi
+  echo -e "\n${Y}=== Extension Pack v3 (CPX3): ultra-deep hardening ===${N}"
+  for step in ext3_integrity_auth_deep ext3_network_desktop_deep ext3_services_logging_deep ext3_files_browsers_surface; do
+    declare -F "$step" >/dev/null 2>&1 || continue
+    "$step" || ext_fail "$step" "CPX3 step reported an error"
+  done
+  CPX3_RAN="yes"
+  log "[CPX3] ultra-deep hardening finished (cumulative ledger: $CPX_CHANGES changes, $CPX_TODOS todos, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext3_health() {
+  local out prev_p="${CPX_HC_PASS:-0}" prev_f="${CPX_HC_FAIL:-0}" p3 f3
+  [ "${CPX3_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== Extension Pack v3 (CPX3) read-back verification ===${N}"
+  if [ -f /etc/host.conf ]; then
+    if grep -Eq '^[[:space:]]*nospoof[[:space:]]+on' /etc/host.conf; then ext_hc "CPX3 /etc/host.conf sets nospoof on" PASS
+    else ext_hc "CPX3 /etc/host.conf sets nospoof on" FAIL "missing nospoof on"; fi
+  fi
+  if [ -f /etc/pam.d/common-session ]; then
+    if grep -Eq 'pam_umask[.]so' /etc/pam.d/common-session; then ext_hc "CPX3 common-session enforces pam_umask" PASS
+    else ext_hc "CPX3 common-session enforces pam_umask" FAIL "missing"; fi
+  fi
+  if [ -f /etc/cups/cups-browsed.conf ] && [ "${REQ_PRINTING:-no}" != "yes" ]; then
+    out=$(systemctl is-active cups-browsed.service 2>/dev/null || true)
+    if [ "$out" != "active" ]; then ext_hc "CPX3 cups-browsed inactive (CVE-2024-47176)" PASS
+    else ext_hc "CPX3 cups-browsed inactive (CVE-2024-47176)" FAIL "still active"; fi
+  fi
+  if [ -s "$CPX3_SURFACE" ]; then ext_hc "CPX3 attack-surface snapshot written" PASS "$CPX3_SURFACE"
+  else ext_hc "CPX3 attack-surface snapshot written" FAIL "missing"; fi
+  p3=$((CPX_HC_PASS - prev_p))
+  f3=$((CPX_HC_FAIL - prev_f))
+  echo "  CPX3 Verification: $p3 passed, $f3 failed  (snapshot: $CPX3_SURFACE)"
+  log "[CPX3] verification: $p3 passed, $f3 failed"
+  return 0
+}
+# ===================== END OF EXTENSION PACK V3 (CPX3) =====================
+
+# ===================== EXTENSION PACK V4 (CPX4) - ADDITIVE DEEP HARDENING =====================
+# Strictly additive companion to CPX/CPX2/CPX3:
+#   - Rogue root CAs, SSL private key perms, weak SSH host keys, krb5 crypto
+#   - Sudoers hardened defaults drop-in (visudo-validated), shadow/opasswd/aging verification
+#   - Transient systemd units (/run/systemd/transient), Apache/Nginx/PHP rogue module loads
+#   - APT insecure Acquire flags, resolv.conf immutable, ARP spoof check, rsyslog listeners
+#   - Crash/coredump purge, cron tar/rsync wildcard privesc audit, /etc/default/* check
+#   - Non-root owned system files, fstab user-mount hardening, GNOME privacy/USB locks
+#   - Forensics triage summary (/var/log/cp-ext/cpx4-forensics.txt)
+# =============================================================================================
+
+CPX4_RAN="no"
+CPX4_FORENSICS="/var/log/cp-ext/cpx4-forensics.txt"
+
+ext4_apt_insecure_bad() {
+  local low="${1,,}"
+  case "$low" in ""|"#"*|"//"*) return 1 ;; esac
+  [[ "$low" =~ (allowunauthenticated|allowinsecurerepositories|allowdowngradetoinsecurerepositories) ]] && [[ "$low" =~ (true|1|yes) ]] && return 0
+  [[ "$low" =~ acquire::(http|https)::(verify-peer|verify-host) ]] && [[ "$low" =~ (false|0|no) ]] && return 0
+  [[ "$low" =~ acquire::check-valid-until ]] && [[ "$low" =~ (false|0|no) ]] && return 0
+  return 1
+}
+
+ext4_krb5_weak_bad() {
+  local low="${1,,}"
+  case "$low" in ""|"#"*|";"*) return 1 ;; esac
+  [[ "$low" =~ (des-cbc-crc|des-cbc-md4|des-cbc-md5|rc4-hmac|arcfour-hmac) ]] && return 0
+  return 1
+}
+
+# ---------------------------------------------------------------------
+# CPX4-1: Rogue CAs, TLS key perms, weak SSH host keys, krb5,
+#         sudoers defaults drop-in, shadow/aging/UID/GID integrity
+# ---------------------------------------------------------------------
+ext4_crypto_auth_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX4: rogue CAs, TLS perms, SSH host keys, krb5, sudoers defaults, account integrity ---${N}"
+  local f d b u tmp line bad_ca_re='(fiddler|portswigger|burp|mitmproxy|charles|superfish|edellroot|do_not_trust|privdog|komodia|dsdtestprovider)'
+
+  # 1) Interception / rogue root CA certificates (equivalent of Windows H10 check).
+  for d in /usr/local/share/ca-certificates /etc/ca-certificates/trust-source/anchors; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      b="${f##*/}"
+      if [[ "${b,,}" =~ $bad_ca_re ]]; then
+        if ext_may_destroy; then
+          ext_quarantine "$f" "interception/rogue root CA certificate"
+          command -v update-ca-certificates >/dev/null 2>&1 && update-ca-certificates --fresh >/dev/null 2>&1 || true
+        else
+          ext_todo "certs4" "Rogue/interception CA cert in $d: $f"
+        fi
+      elif command -v openssl >/dev/null 2>&1; then
+        line=$(openssl x509 -in "$f" -noout -subject -issuer 2>/dev/null | tr '\n' ' ')
+        if [[ "${line,,}" =~ $bad_ca_re ]]; then
+          if ext_may_destroy; then
+            ext_quarantine "$f" "interception/rogue root CA certificate ($line)"
+            command -v update-ca-certificates >/dev/null 2>&1 && update-ca-certificates --fresh >/dev/null 2>&1 || true
+          else
+            ext_todo "certs4" "Rogue/interception CA cert: $f ($line)"
+          fi
+        else
+          ext_todo "certs4" "Custom local CA certificate installed (verify README requires): $f ($line)"
+        fi
+      fi
+    done 3< <(find "$d" -maxdepth 3 -type f \( -iname '*.crt' -o -iname '*.pem' -o -iname '*.cer' \) -print0 2>/dev/null)
+  done
+
+  # 2) /etc/ssl/private permissions (keys must not be world-readable).
+  if [ -d /etc/ssl/private ] && [ ! -L /etc/ssl/private ]; then
+    ext_tighten 710 /etc/ssl/private
+    while IFS= read -r -d '' f <&3; do
+      ext_tighten 640 "$f"
+    done 3< <(find /etc/ssl/private -maxdepth 2 -type f -print0 2>/dev/null)
+  fi
+
+  # 3) Weak SSH host keys (DSA or RSA < 2048 bits) & missing AllowUsers reminder.
+  if [ -d /etc/ssh ]; then
+    if [ -f /etc/ssh/ssh_host_dsa_key ] && ext_may_destroy; then
+      ext_quarantine /etc/ssh/ssh_host_dsa_key "outdated DSA SSH host key" || true
+      rm -f /etc/ssh/ssh_host_dsa_key.pub
+      ext6_sshd_drop_line "HostKey[[:space:]]+/etc/ssh/ssh_host_dsa_key"
+    fi
+    if command -v ssh-keygen >/dev/null 2>&1 && [ -f /etc/ssh/ssh_host_rsa_key.pub ]; then
+      line=$(ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub 2>/dev/null | awk '{print $1}')
+      if [[ "$line" =~ ^[0-9]+$ ]] && [ "$line" -lt 2048 ]; then
+        ext_quarantine /etc/ssh/ssh_host_rsa_key "RSA SSH host key with only $line bits" && rm -f /etc/ssh/ssh_host_rsa_key.pub
+        if [ ! -e /etc/ssh/ssh_host_rsa_key ] && ssh-keygen -q -t rsa -b 4096 -N "" -f /etc/ssh/ssh_host_rsa_key >/dev/null 2>&1; then
+          ext_change "ssh4" "/etc/ssh/ssh_host_rsa_key" "new 4096-bit host key" "was $line bits"
+          systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+        else
+          ext_todo "ssh4" "SSH RSA host key was too short - create a new one: sudo ssh-keygen -A"
+        fi
+      fi
+    fi
+    if [ "${SSH_REQUIRED:-no}" = "yes" ] && [ -n "${AUTHORIZED_USERS:-}${ADMIN_USERS:-}" ] && [ -f /etc/ssh/sshd_config ]; then
+      if ! grep -RqiE '^[[:space:]]*(AllowUsers|AllowGroups)[[:space:]]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+        ext_note "ssh4" "SSH has no AllowUsers/AllowGroups line"
+      fi
+    fi
+  fi
+
+  # 4) Kerberos config weak crypto (des/rc4/arcfour).
+  for f in /etc/krb5.conf /etc/krb5.conf.d/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_comment_lines "$f" "crypto4" ext4_krb5_weak_bad || true
+  done
+
+  # 5) Sudoers hardened defaults drop-in (validated with visudo -c; auto-removed if invalid).
+  if command -v visudo >/dev/null 2>&1 && [ -d /etc/sudoers.d ]; then
+    f=/etc/sudoers.d/99-cpx4-defaults
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX4SUDO'
+# CyberPatriot CPX4 hardened sudo defaults
+Defaults use_pty
+Defaults env_reset
+Defaults passwd_tries=3
+Defaults timestamp_timeout=5
+Defaults !pwfeedback
+Defaults logfile="/var/log/sudo.log"
+CPX4SUDO
+      chown root:root "$f" 2>/dev/null
+      chmod 440 "$f" 2>/dev/null
+      if visudo -c >/dev/null 2>&1; then
+        ext_change "sudo4" "$f" "added hardened sudo defaults drop-in (use_pty, passwd_tries=3, timeout=5)"
+      else
+        rm -f "$f"
+        ext_fail "sudo4" "visudo rejected $f; removed"
+      fi
+    fi
+    # Flag hidden dotfiles or non-root-owned files in /etc/sudoers.d.
+    while IFS= read -r -d '' f <&3; do
+      if [ "$(stat -c %u -- "$f" 2>/dev/null)" != "0" ]; then
+        chown root:root -- "$f" 2>/dev/null && chmod 440 -- "$f" 2>/dev/null && ext_change "sudo4" "$f" "owner set to root"
+      fi
+      b="${f##*/}"
+      case "$b" in .*) ext_may_destroy && ext_quarantine "$f" "hidden file in /etc/sudoers.d" || ext_todo "sudo4" "Hidden file in /etc/sudoers.d: $f" ;; esac
+    done 3< <(find /etc/sudoers.d -maxdepth 1 -type f -print0 2>/dev/null)
+  fi
+
+  # 6) Backup account file perms + aging enforcement on authorized accounts + UID/GID integrity.
+  for f in /etc/security/opasswd /etc/security/opasswd.old /etc/shadow- /etc/gshadow-; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 600 "$f"
+  done
+  for f in /etc/passwd- /etc/group-; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 644 "$f" root:root
+  done
+
+  if command -v chage >/dev/null 2>&1; then
+    local maxd="${MAX_DAYS:-60}" mind="${MIN_DAYS:-1}"
+    [[ "$maxd" =~ ^[0-9]+$ ]] || maxd=60
+    [[ "$mind" =~ ^[0-9]+$ ]] || mind=1
+    for u in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null); do
+      ext_is_authorized "$u" || continue
+      inlist "$u" "${README_LOCK_USERS:-}" && continue
+      local cmax cmin cinact
+      cmax=$(awk -F: -v user="$u" '$1 == user {print $5}' /etc/shadow 2>/dev/null)
+      cmin=$(awk -F: -v user="$u" '$1 == user {print $4}' /etc/shadow 2>/dev/null)
+      cinact=$(awk -F: -v user="$u" '$1 == user {print $7}' /etc/shadow 2>/dev/null)
+      if [ -z "$cmax" ] || ! [[ "$cmax" =~ ^[0-9]+$ ]] || [ "$cmax" -gt "$maxd" ] || [ "$cmax" -eq 0 ]; then
+        chage -M "$maxd" "$u" >/dev/null 2>&1 && ext_change "accounts4" "$u" "enforced max password age $maxd days (was ${cmax:-unset})"
+      fi
+      if [ -z "$cmin" ] || ! [[ "$cmin" =~ ^[0-9]+$ ]] || [ "$cmin" -lt "$mind" ]; then
+        chage -m "$mind" "$u" >/dev/null 2>&1 && ext_change "accounts4" "$u" "enforced min password age $mind days (was ${cmin:-unset})"
+      fi
+      ext_unexpire "$u" "$maxd" || true
+      if [ -z "$cinact" ] || ! [[ "$cinact" =~ ^[0-9]+$ ]] || [ "$cinact" -gt 30 ]; then
+        chage -I 30 "$u" >/dev/null 2>&1 && ext_change "accounts4" "$u" "enforced inactive lockout 30 days (was ${cinact:-unset})"
+      fi
+    done
+  fi
+
+  # Duplicate UIDs (non-zero), missing primary GIDs, duplicate human home dirs, missing/writable shells.
+  line=$(awk -F: '$3 != 0 { c[$3]++; u[$3] = u[$3] (u[$3] ? "," : "") $1 } END { for (id in c) if (c[id] > 1) print id ":" u[id] }' /etc/passwd 2>/dev/null | tr '\n' ' ')
+  [ -n "$line" ] && ext_todo "accounts4" "Duplicate non-zero UID(s) in /etc/passwd: $line"
+  line=$(awk -F: 'FNR==NR{g[$3]=1;next} !($4 in g){print $1 "(gid=" $4 ")"}' /etc/group /etc/passwd 2>/dev/null | head -n 10 | tr '\n' ' ')
+  [ -n "$line" ] && ext_todo "accounts4" "User(s) with non-existent primary GID: $line"
+  line=$(awk -F: '$3 >= 1000 && $3 < 65534 { c[$6]++; u[$6] = u[$6] (u[$6] ? "," : "") $1 } END { for (h in c) if (c[h] > 1) print h "(" u[h] ")" }' /etc/passwd 2>/dev/null | tr '\n' ' ')
+  [ -n "$line" ] && ext_todo "accounts4" "Duplicate home directory shared by multiple human users: $line"
+  while IFS=: read -r u _ _ _ _ _ sh <&3; do
+    [ -n "$sh" ] || continue
+    ext_is_login_shell "$sh" || continue
+    if [ ! -x "$sh" ]; then
+      ext_todo "accounts4" "Account '$u' has missing/non-executable shell: $sh"
+    elif [ -n "$(find "$sh" -perm -0002 2>/dev/null)" ]; then
+      ext_todo "accounts4" "Account '$u' login shell is world-writable: $sh"
+    fi
+  done 3< /etc/passwd
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX4-2: Transient systemd units, rogue Apache/Nginx/PHP modules,
+#         extra dotfiles (emacs/nano/less/mailcap), cron wildcard privesc,
+#         non-root system files, /etc/default/* check
+# ---------------------------------------------------------------------
+ext4_persistence_modules_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX4: transient units, rogue web/PHP modules, editor hooks, cron wildcards, system owners ---${N}"
+  local f d h b line tmp
+
+  # 1) Transient systemd units (/run/systemd/transient/) created via systemd-run.
+  if [ -d /run/systemd/transient ]; then
+    for f in /run/systemd/transient/*.service /run/systemd/transient/*.timer; do
+      [ -f "$f" ] || continue
+      b="${f##*/}"
+      case "${b,,}" in cp-*|cpx*|ccs*|*cyberpatriot*|snap.*|session-*|user@*|app-*|dbus-*) continue ;; esac
+      line=$(grep -m 1 '^[[:space:]]*ExecStart=' "$f" 2>/dev/null)
+      line="${line#*=}"
+      if [ -n "$line" ] && { ext_cmd_is_malicious "$line" || ext2_line_has_stealth "$line"; } && ext_may_destroy; then
+        systemctl stop "$b" "${b%.service}.timer" >/dev/null 2>&1
+        ext_change "systemd4" "$b" "stopped" "temporary service with a backdoor command: ${line:0:120}"
+      elif [ -n "$line" ] && ext_cmd_is_custom "$line"; then
+        ext_todo "systemd4" "Temporary service started by hand (systemd-run): $b ${line:0:140}"
+      fi
+    done
+  fi
+
+  # 2) Rogue Apache LoadModule / Nginx load_module / PHP extension= outside standard lib dirs.
+  for f in /etc/apache2/mods-enabled/*.load /etc/apache2/apache2.conf /etc/apache2/conf-enabled/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    while IFS= read -r line <&3; do
+      [[ "$line" =~ ^[[:space:]]*LoadModule[[:space:]]+[^[:space:]]+[[:space:]]+\"?([^\";[:space:]]+) ]] || continue
+      b="${BASH_REMATCH[1]}"
+      case "$b" in
+        /usr/lib/apache2/modules/*|modules/*) ;;
+        *) ext_todo "web4" "Apache LoadModule points outside standard dir ($f): $b" ;;
+      esac
+    done 3< "$f"
+  done
+  for f in /etc/nginx/nginx.conf /etc/nginx/modules-enabled/*.conf; do
+    [ -f "$f" ] || continue
+    while IFS= read -r line <&3; do
+      [[ "$line" =~ ^[[:space:]]*load_module[[:space:]]+\"?([^\";[:space:]]+) ]] || continue
+      b="${BASH_REMATCH[1]}"
+      case "$b" in
+        /usr/lib/nginx/modules/*|modules/*) ;;
+        *) ext_todo "web4" "Nginx load_module points outside standard dir ($f): $b" ;;
+      esac
+    done 3< "$f"
+  done
+  for f in /etc/php/*/*/php.ini /etc/php/*/*/conf.d/*.ini; do
+    [ -f "$f" ] || continue
+    while IFS= read -r line <&3; do
+      [[ "$line" =~ ^[[:space:]]*(zend_)?extension[[:space:]]*=[[:space:]]*\"?(/[^\"[:space:];]+) ]] || continue
+      b="${BASH_REMATCH[2]}"
+      case "$b" in
+        /usr/lib/php/*|/usr/lib64/php/*) ;;
+        *) ext_todo "web4" "PHP extension points outside standard dir ($f): $b" ;;
+      esac
+    done 3< "$f"
+  done
+
+  # 3) Unpackaged .so libraries in /usr/local/lib (possible LD hijack).
+  if [ -d /usr/local/lib ]; then
+    while IFS= read -r -d '' f <&3; do
+      ext_pkg_owned "$f" && continue
+      ext_note "integrity4" "Shared library that no package installed: $f"
+    done 3< <(find /usr/local/lib -maxdepth 3 -type f -name '*.so*' -print0 2>/dev/null)
+  fi
+
+  # 4) Extra dotfiles (emacs, nanorc, lessfilter, bashrc.d) + /etc/mailcap suspicious handlers.
+  while IFS= read -r h <&4; do
+    for f in "$h/.emacs" "$h/.emacs.d/init.el" "$h/.nanorc" "$h/.lessfilter" "$h"/.bashrc.d/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      ext2_file_has_stealth "$f" && ext_todo "persistence4" "Suspicious user startup/editor hook: $f"
+    done
+  done 4< <(ext_homes)
+  if [ -f /etc/mailcap ]; then
+    line=$(grep -niE '(/tmp/|/var/tmp/|/dev/shm/|curl[[:space:]]+.*\|[[:space:]]*(ba)?sh|nc[[:space:]]+-e|netcat|socat)' /etc/mailcap 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && { ext_comment_lines /etc/mailcap "persistence4" ext2_line_has_stealth || ext_todo "persistence4" "Suspicious /etc/mailcap handler: ${line:0:200}"; }
+  fi
+
+  # 5) Cron wildcard privilege escalation audit (tar/rsync/chmod/chown with '*').
+  for f in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    line=$(grep -niE '(tar|rsync|chown|chmod)[[:space:]].*([[:space:]]\*($|[[:space:]]))' "$f" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' | head -n 3 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "cron4" "Possible cron wildcard privesc in $f: ${line:0:200}"
+  done
+
+  # 6) /etc/default/* permissions & malicious DAEMON_ARGS/OPTIONS/ARGS.
+  for f in /etc/default/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "${f##*/}" in grub) continue ;; esac
+    ext_tighten 644 "$f"
+    line=$(grep -niE '^[[:space:]]*(DAEMON_ARGS|OPTIONS|ARGS|EXTRA_ARGS|FLAGS)=.*(/tmp/|/var/tmp/|/dev/shm/|nc[[:space:]]|netcat|socat|curl[[:space:]]|wget[[:space:]])' "$f" 2>/dev/null | head -n 3 | tr '\n' ' ')
+    [ -n "$line" ] && { ext_comment_lines "$f" "persistence4" ext2_line_has_stealth || [[ ! "$line" =~ /tmp/|/dev/shm/ ]] || ext_todo "persistence4" "Suspicious service args in $f: ${line:0:200}"; }
+  done
+
+  # 7) Non-root-owned system binaries/config files.
+  while IFS= read -r -d '' f <&3; do
+    case "${f##*/}" in at|atd|batch|man|mandb) continue ;; esac
+    # chown also drops a set-user-ID bit, which is what we want for a program owned by a normal user
+    chown root -- "$f" 2>/dev/null && ext_change "integrity4" "$f" "owner set to root" "another user could replace it"
+  done 3< <(find /bin/ /sbin/ /usr/bin/ /usr/sbin/ /usr/local/bin/ /usr/local/sbin/ /etc/systemd/system/ /etc/pam.d/ /etc/ssh/ -xdev -maxdepth 2 -type f ! -user root -print0 2>/dev/null)
+
+  # 8) Kernel update/package hooks outside CPX42 list.
+  ext_scan_script_dir "persistence4" /etc/kernel/header_postinst.d /etc/ca-certificates/update.d /etc/update-notifier/package-data-downloads 2>/dev/null || true
+
+  # 9) World-writable systemd/binary/library directories.
+  for d in /etc/systemd/system /usr/local/bin /usr/local/sbin /usr/local/lib /etc/pam.d /etc/ssh; do
+    [ -d "$d" ] && [ ! -L "$d" ] && ext_tighten 755 "$d"
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX4-3: APT insecure Acquire flags, resolv.conf immutable, ARP spoof,
+#         rsyslog listeners, crash/coredump cleanup, fstab user mounts,
+#         iptables legacy vs nft, systemd system.conf, GNOME privacy/USB
+# ---------------------------------------------------------------------
+ext4_net_apt_desktop_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX4: APT TLS/auth flags, ARP/iptables/rsyslog, crashes, fstab user mounts, systemd, GNOME privacy ---${N}"
+  local f d line tmp
+
+  # 1) APT insecure options (Verify-Peer false, AllowUnauthenticated, Check-Valid-Until false).
+  for f in /etc/apt/apt.conf /etc/apt/apt.conf.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in *.dpkg-*|*.bak|*.cpx*) continue ;; esac
+    tmp=$(cat "$f" 2>/dev/null)
+    if ext_comment_lines "$f" "apt4" ext4_apt_insecure_bad && command -v apt-config >/dev/null 2>&1 && ! apt-config dump >/dev/null 2>&1; then
+      printf '%s\n' "$tmp" > "$f"
+      ext_todo "apt4" "Insecure APT option inside a block in $f - remove it by hand"
+    fi
+  done
+  if [ -f /etc/apt/sources.list ] || [ -d /etc/apt/sources.list.d ]; then
+    line=$(grep -RniE '\[[^]]*trusted=yes[^]]*\]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && { ext6_apt_untrust || ext_todo "apt4" "APT source uses [trusted=yes] (bypasses GPG signature checks!): ${line:0:220}"; }
+  fi
+  if command -v snap >/dev/null 2>&1; then
+    line=$(snap refresh --time 2>/dev/null | grep -i 'hold:' || true)
+    if [ -n "$line" ]; then
+      if snap refresh --unhold >/dev/null 2>&1; then ext_change "apt4" "snap" "updates were on hold; released"
+      else ext_todo "apt4" "Snap refresh hold detected: $line"; fi
+    fi
+  fi
+
+  # 2) /etc/resolv.conf immutable attribute check.
+  if [ -f /etc/resolv.conf ] && command -v lsattr >/dev/null 2>&1; then
+    line=$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}')
+    case "$line" in
+      *i*)
+        chattr -i /etc/resolv.conf 2>/dev/null && ext_change "network4" "/etc/resolv.conf" "cleared immutable flag (+i) pinned on DNS config" ;;
+    esac
+  fi
+
+  # 3) Duplicate MACs in ARP cache (possible ARP spoofing) + iptables legacy/nft split-brain.
+  if command -v ip >/dev/null 2>&1; then
+    line=$(ip neigh show 2>/dev/null | awk '/lladdr/ { c[$5]++; ips[$5] = ips[$5] (ips[$5] ? "," : "") $1 } END { for (m in c) if (c[m] > 1) print m "(" ips[m] ")" }' | tr '\n' ' ')
+    [ -n "$line" ] && ext_note "network4" "Two addresses share one MAC address: $line"
+  fi
+  if command -v iptables-legacy >/dev/null 2>&1 && command -v iptables-nft >/dev/null 2>&1; then
+    local leg_cnt nft_cnt
+    leg_cnt=$(iptables-legacy -S 2>/dev/null | wc -l || echo 0)
+    nft_cnt=$(iptables-nft -S 2>/dev/null | wc -l || echo 0)
+    if [ "${leg_cnt:-0}" -gt 4 ] && [ "${nft_cnt:-0}" -gt 4 ]; then
+      ext_note "firewall4" "Both iptables-legacy ($leg_cnt lines) and iptables-nft ($nft_cnt lines) contain rules"
+    fi
+  fi
+
+  # 4) rsyslog remote listener check (TCP/UDP 514 shouldn't be open unless log server).
+  ext6_rsyslog_network
+
+  # 5) Clean stray crash dumps / coredumps (contain memory & passwords).
+  for d in /var/crash /var/lib/systemd/coredump; do
+    [ -d "$d" ] || continue
+    local ccnt=0
+    while IFS= read -r -d '' f <&3; do
+      ext_may_destroy && rm -f -- "$f" && ccnt=$((ccnt + 1))
+    done 3< <(find "$d" -maxdepth 1 -type f \( -name '*.crash' -o -name 'core.*' -o -name '*.lz4' -o -name '*.zst' \) -print0 2>/dev/null)
+    [ "$ccnt" -gt 0 ] && ext_change "cleanup4" "$d" "removed $ccnt crash/core dump file(s)"
+  done
+
+  # 6) Check /etc/fstab for 'user'/'users' mount options missing noexec,nosuid,nodev.
+  if [ -f /etc/fstab ]; then
+    line=$(awk '$1 !~ /^#/ && NF >= 4 && $4 ~ /(^|,)users?(,|$)/ && ($4 !~ /noexec/ || $4 !~ /nosuid/ || $4 !~ /nodev/) { print $2 "(" $4 ")" }' /etc/fstab 2>/dev/null | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "fs4" "fstab user-mountable entry missing nodev,nosuid,noexec: $line"
+  fi
+
+  # 7) Check /var/log/{wtmp,btmp,lastlog} integrity & permissions.
+  [ -f /var/log/wtmp ] && ext_tighten 664 /var/log/wtmp
+  [ -f /var/log/lastlog ] && ext_tighten 664 /var/log/lastlog
+  [ -f /var/log/btmp ] && ext_tighten 660 /var/log/btmp
+
+  # 8) systemd manager hardening drop-in (no core dumps, no Ctrl-Alt-Del burst reboot).
+  if [ -d /etc/systemd ]; then
+    mkdir -p /etc/systemd/system.conf.d 2>/dev/null
+    f=/etc/systemd/system.conf.d/99-cpx4.conf
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX4SYSD'
+[Manager]
+DumpCore=no
+DefaultLimitCORE=0
+CtrlAltDelBurstAction=none
+CPX4SYSD
+      chmod 644 "$f" 2>/dev/null
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      ext_change "systemd4" "$f" "disabled systemd DumpCore, core limit, and Ctrl-Alt-Del burst reboot"
+    fi
+  fi
+
+  # 9) CUPS privacy settings (do not keep old print job files/metadata indefinitely).
+  if [ -f /etc/cups/cupsd.conf ]; then
+    ext_kv /etc/cups/cupsd.conf PreserveJobFiles No " " cups4 || true
+    ext_kv /etc/cups/cupsd.conf PreserveJobHistory No " " cups4 || true
+  fi
+
+  # 10) GNOME privacy & USB protection via dconf (only when schemas exist).
+  if command -v dconf >/dev/null 2>&1 && [ -d /etc/dconf/db/local.d ] && ls /usr/share/glib-2.0/schemas 2>/dev/null | grep -q 'org[.]gnome[.]desktop[.]privacy'; then
+    f=/etc/dconf/db/local.d/99-cpx4-privacy
+    if [ ! -f "$f" ]; then
+      cat > "$f" <<'CPX4PRIV'
+[org/gnome/desktop/privacy]
+remember-recent-files=false
+remove-old-temp-files=true
+remove-old-trash-files=true
+send-software-usage-stats=false
+report-technical-problems=false
+usb-protection=true
+usb-protection-level='lockscreen'
+CPX4PRIV
+      chmod 644 "$f" 2>/dev/null
+      (umask 022; dconf update) >/dev/null 2>&1 && ext_change "privacy4" "$f" "enabled GNOME privacy & USB lockscreen protection"
+    fi
+  fi
+
+  # 11) Auditd reliability tuning + forensics triage report.
+  if [ -f /etc/audit/auditd.conf ]; then
+    ext_kv /etc/audit/auditd.conf flush incremental_async " = " audit4 || true
+    ext_kv /etc/audit/auditd.conf freq 50 " = " audit4 || true
+  fi
+
+
+  mkdir -p /var/log/cp-ext 2>/dev/null || true
+  {
+    echo "=== CPX4 Forensics Triage Summary ($(date '+%F %T')) ==="
+    echo "--- Recent Failed Logins (lastb -n 20) ---"
+    command -v lastb >/dev/null 2>&1 && lastb -n 20 2>/dev/null || true
+    echo "--- Recent Successful Logins (last -n 20) ---"
+    command -v last >/dev/null 2>&1 && last -n 20 2>/dev/null || true
+    echo "--- Active Faillock Counters ---"
+    command -v faillock >/dev/null 2>&1 && faillock 2>/dev/null | head -n 40 || true
+    echo "--- Recent Sudo/Auth Events ---"
+    [ -r /var/log/auth.log ] && grep -E '(useradd|adduser|usermod|userdel|groupadd|sudo:|COMMAND=|sshd.*Accepted|sshd.*Failed)' /var/log/auth.log 2>/dev/null | tail -n 40 || true
+    echo "--- World-Writable Sockets in /tmp /var/tmp /run ---"
+    find /tmp /var/tmp /run -maxdepth 3 -type s -perm -0002 2>/dev/null | head -n 20 || true
+    echo "--- Unusual Dev/Python/Node Listening Processes ---"
+    command -v ss >/dev/null 2>&1 && ss -tulnp 2>/dev/null | grep -iE '(python|node|ruby|jupyter|code-server|flask|uvicorn|gunicorn|vnc|x2go|dropbear)' || true
+  } > "$CPX4_FORENSICS" 2>/dev/null || true
+  chmod 600 "$CPX4_FORENSICS" 2>/dev/null || true
+  log "[CPX4] forensics triage written to $CPX4_FORENSICS"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX4 Entry Points
+# ---------------------------------------------------------------------
+sec_ext4_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  if [ "${CPX_RAN:-no}" != "yes" ] && [ "${CPX2_RAN:-no}" != "yes" ] && [ "${CPX3_RAN:-no}" != "yes" ]; then
+    ask "Run Extension Pack v4 (CPX4: rogue CAs, sudoers defaults, aging, transient units, rogue web/PHP modules, APT TLS, ARP/rsyslog, GNOME privacy, forensics)?" "Y" || return 0
+    ext_init
+  fi
+  echo -e "\n${Y}=== Extension Pack v4 (CPX4): deep forensics & hardening ===${N}"
+  for step in ext4_crypto_auth_deep ext4_persistence_modules_deep ext4_net_apt_desktop_deep; do
+    declare -F "$step" >/dev/null 2>&1 || continue
+    "$step" || ext_fail "$step" "CPX4 step reported an error"
+  done
+  CPX4_RAN="yes"
+  log "[CPX4] completed (cumulative ledger: $CPX_CHANGES changes, $CPX_TODOS todos, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext4_health() {
+  local prev_p="${CPX_HC_PASS:-0}" prev_f="${CPX_HC_FAIL:-0}" p4 f4
+  [ "${CPX4_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== Extension Pack v4 (CPX4) read-back verification ===${N}"
+  if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
+    if visudo -c >/dev/null 2>&1; then ext_hc "CPX4 sudoers (incl. drop-in) valid" PASS
+    else ext_hc "CPX4 sudoers (incl. drop-in) valid" FAIL "visudo -c failed"; fi
+  fi
+  if [ -f /etc/systemd/system.conf.d/99-cpx4.conf ]; then
+    ext_hc "CPX4 systemd DumpCore/CtrlAltDel hardening present" PASS
+  fi
+  if [ -s "$CPX4_FORENSICS" ]; then ext_hc "CPX4 forensics triage report written" PASS "$CPX4_FORENSICS"
+  else ext_hc "CPX4 forensics triage report written" FAIL "missing"; fi
+  p4=$((CPX_HC_PASS - prev_p))
+  f4=$((CPX_HC_FAIL - prev_f))
+  echo "  CPX4 Verification: $p4 passed, $f4 failed  (forensics: $CPX4_FORENSICS)"
+  log "[CPX4] verification: $p4 passed, $f4 failed"
+  return 0
+}
+# ===================== END OF EXTENSION PACK V4 (CPX4) =====================
+
+# ===================== EXTENSION PACK V5 (CPX5) - ADDITIVE DEEP HARDENING =====================
+# Strictly additive companion to CPX/CPX2/CPX3/CPX4:
+#   - Sudoers subtle bypasses (Runas_Alias, !tty_tickets, timestamp_type=global, lecture=never)
+#   - /etc/subuid & /etc/subgid, PAM common-password check, chsh/chfn/pkexec, auth_keys owner
+#   - Strict L2 sysctl (io_uring_disabled=2, bootp_relay, drop_gratuitous_arp, SACK, RA limits, ftrace)
+#   - Env-hijack vars (GCONV_PATH, HOSTALIASES, LOCPATH, NLSPATH, LD_CONFIG_FILE), PATH stat audit
+#   - .deny removal once .allow exists, config symlinks escaping /etc|/usr|/lib, stray agents/sockets
+#   - Extra services: Memcached, Elasticsearch, Grafana, Jenkins, MongoDB/Redis/Samba/vsftpd/CUPS extras
+#   - Global pip/npm/gem offensive package audit, classic snaps, Flatpak host overrides, AppArmor unconfined
+#   - Extra validated auditd syscall rules (ptrace, bpf, userfaultfd, kexec_load, unshare, setns)
+#   - logind RemoveIPC=yes, NAutoVTs=2, /etc/hosts localhost sanity, ClamAV/AIDE status
+# =============================================================================================
+
+CPX5_RAN="no"
+CPX5_REPORT="/var/log/cp-ext/cpx5-surface.txt"
+
+ext5_env_hijack_bad() {
+  local low="${1,,}"
+  case "$low" in ""|"#"*) return 1 ;; esac
+  [[ "$low" =~ (^|[[:space:];])(export[[:space:]]+)?(gconv_path|hostaliases|locpath|nlspath|ld_config_file|tmpdir)[[:space:]]*= ]] && \
+    [[ "$low" =~ (/tmp|/var/tmp|/dev/shm|/home/|/root/) ]] && return 0
+  return 1
+}
+
+# ---------------------------------------------------------------------
+# CPX5-1: Sudo subtle bypasses, subuid/subgid, common-password,
+#         authorized_keys ownership, SSH extra directives, .deny cleanup
+# ---------------------------------------------------------------------
+ext5_auth_sudo_ssh_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX5: sudo subtle bypasses, subuid/subgid, PAM common-password, auth_keys owner, .deny ---${N}"
+  local f d h u owner line tmp
+
+  # 1) Sudoers subtle bypasses (global timestamp sharing, !tty_tickets, Runas_Alias review).
+  for f in /etc/sudoers /etc/sudoers.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "${f##*/}" in *.*|*~) [ "$f" != "/etc/sudoers" ] && continue ;; esac
+    ext6_sudo_defaults "$f"
+  done
+
+  # 2) /etc/subuid & /etc/subgid unexpected userns ranges.
+  for f in /etc/subuid /etc/subgid; do
+    [ -f "$f" ] || continue
+    line=$(awk -F: 'NF>=3 && $1 != "" { print $1 ":" $2 ":" $3 }' "$f" 2>/dev/null | head -n 10 | tr '\n' ' ')
+    if [ -n "$line" ]; then
+      while IFS=: read -r u _ _ <&3; do
+        [ -n "$u" ] || continue
+        ext_is_authorized "$u" || ext_note "accounts5" "$f has an ID range for '$u'"
+      done 3< "$f"
+    fi
+  done
+
+  # 3) Remove /etc/cron.deny and /etc/at.deny once matching .allow exists (CIS).
+  if [ -f /etc/cron.allow ] && [ -f /etc/cron.deny ]; then
+    ext_quarantine /etc/cron.deny "superseded by /etc/cron.allow (CIS)" || rm -f /etc/cron.deny 2>/dev/null || true
+  fi
+  if [ -f /etc/at.allow ] && [ -f /etc/at.deny ]; then
+    ext_quarantine /etc/at.deny "superseded by /etc/at.allow (CIS)" || rm -f /etc/at.deny 2>/dev/null || true
+  fi
+
+  # 4) Verify /etc/pam.d/common-password enforces pwquality/pwhistory and strong minlen.
+  f=/etc/pam.d/common-password
+  if [ -f "$f" ]; then
+    grep -Eq '^[[:space:]]*password[[:space:]].*pam_pwquality[.]so' "$f" || ext_todo "pam5" "$f lacks pam_pwquality.so"
+    grep -Eq '^[[:space:]]*password[[:space:]].*pam_pwhistory[.]so' "$f" || grep -Eq '^[[:space:]]*password[[:space:]].*pam_unix[.]so.*remember=' "$f" || ext_todo "pam5" "$f lacks password history (pam_pwhistory / remember=)"
+    line=$(grep -E '^[[:space:]]*password[[:space:]].*minlen=[0-9]+' "$f" 2>/dev/null | sed -nE 's/.*minlen=([0-9]+).*/\1/p' | head -n 1)
+    if [[ "$line" =~ ^[0-9]+$ ]] && [ "$line" -lt "${MIN_LEN:-14}" ]; then
+      ext_todo "pam5" "$f sets inline minlen=$line (< ${MIN_LEN:-14}) - raise it to match README"
+    fi
+  fi
+
+  # 5) Check critical auth binary permissions and pkexec/chsh/chfn.
+  for f in /usr/bin/sudo /bin/su /usr/bin/su /usr/bin/passwd /usr/bin/pkexec /usr/bin/chsh /usr/bin/chfn; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    owner=$(stat -c '%U:%G %a' -- "$f" 2>/dev/null)
+    case "$owner" in
+      root:root*) ;;
+      *) ext_todo "integrity5" "Auth binary $f has unexpected ownership/mode: $owner" ;;
+    esac
+  done
+
+  # 6) Check authorized_keys ownership (must belong to home user or root).
+  while IFS= read -r h <&4; do
+    u=$(awk -F: -v d="$h" '$6 == d {print $1; exit}' /etc/passwd 2>/dev/null)
+    for f in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      owner=$(stat -c '%U' -- "$f" 2>/dev/null)
+      if [ "$owner" != "root" ] && [ -n "$u" ] && [ "$owner" != "$u" ]; then
+        chown "$u" -- "$f" 2>/dev/null && chmod 600 -- "$f" 2>/dev/null && ext_change "ssh5" "$f" "owner set to $u" "was $owner, who could add login keys for $u"
+      fi
+    done
+  done 4< <(ext_homes)
+
+  # 7) Extra SSH hardening directives (TCPKeepAlive no, X11DisplayOffset 10, ClientAlive) when SSH required.
+  if [ "${SSH_REQUIRED:-no}" = "yes" ] && command -v sshd >/dev/null 2>&1 && [ -f /etc/ssh/sshd_config ]; then
+    tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+    if [ -n "$tmp" ]; then
+      cat /etc/ssh/sshd_config > "$tmp"
+      if ext_sshd_main_set /etc/ssh/sshd_config "TCPKeepAlive no" "RekeyLimit 512M 1h" "IgnoreUserKnownHosts yes"; then
+        if sshd -t >/dev/null 2>&1; then
+          ext_change "ssh5" "/etc/ssh/sshd_config" "added TCPKeepAlive no, RekeyLimit 512M 1h, IgnoreUserKnownHosts yes"
+          systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+        else
+          cat "$tmp" > /etc/ssh/sshd_config
+          ext_fail "ssh5" "sshd -t rejected CPX5 sshd directives; restored"
+        fi
+      fi
+      rm -f "$tmp"
+    fi
+  fi
+
+  # 8) /etc/hosts localhost sanity & /etc/security/time.conf audit.
+  if [ -f /etc/hosts ]; then
+    if ! grep -Eq '^[[:space:]]*127[.]0[.]0[.]1[[:space:]].*\blocalhost\b' /etc/hosts; then
+      ext_backup /etc/hosts
+      ext_append_line /etc/hosts "127.0.0.1 localhost" && ext_change "network5" "/etc/hosts" "added 127.0.0.1 localhost"
+    fi
+  fi
+  if [ -f /etc/security/time.conf ]; then
+    line=$(grep -vE '^[[:space:]]*(#|$)' /etc/security/time.conf 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "pam5" "Active rules in /etc/security/time.conf: ${line:0:180}"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX5-2: Strict L2 sysctl, env-hijacks, PATH dir mode audit,
+#         config symlinks escaping /etc|/usr|/lib, logind RemoveIPC,
+#         extra syscall auditd rules, UFW exposed risky ports
+# ---------------------------------------------------------------------
+ext5_kernel_env_fw_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX5: strict L2 sysctl, env hijacks, PATH ACLs, escaping symlinks, logind, auditd, UFW ---${N}"
+  local f d p line tmp k v
+
+  # 1) Strict L2 sysctl parameters NOT set in CPX9 or CPX2.
+  f=/etc/sysctl.d/99-cp-ext5.conf
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+  if [ -n "$tmp" ]; then
+    {
+      echo "# CyberPatriot CPX5 strict L2 kernel/network hardening"
+      for line in \
+        kernel.io_uring_disabled=2 \
+        net.ipv4.conf.all.bootp_relay=0 \
+        net.ipv4.conf.default.bootp_relay=0 \
+        net.ipv4.conf.all.drop_gratuitous_arp=1 \
+        net.ipv4.conf.all.drop_unicast_in_l2_multicast=1 \
+        net.ipv4.conf.all.ignore_routes_with_linkdown=1 \
+        net.ipv4.conf.default.ignore_routes_with_linkdown=1 \
+        net.ipv4.conf.all.shared_media=0 \
+        net.ipv4.conf.default.shared_media=0 \
+        net.ipv4.tcp_synack_retries=2 \
+        net.ipv4.tcp_syn_retries=3 \
+        net.ipv4.tcp_fin_timeout=15 \
+        net.ipv4.tcp_keepalive_probes=5 \
+        net.ipv4.tcp_keepalive_intvl=15 \
+        net.ipv6.conf.all.accept_ra_defrtr=0 \
+        net.ipv6.conf.default.accept_ra_defrtr=0 \
+        net.ipv6.conf.all.accept_ra_pinfo=0 \
+        net.ipv6.conf.default.accept_ra_pinfo=0 \
+        net.ipv6.conf.all.accept_ra_rtr_pref=0 \
+        net.ipv6.conf.default.accept_ra_rtr_pref=0 \
+        net.ipv6.conf.all.router_solicitations=0 \
+        net.ipv6.conf.default.router_solicitations=0; do
+        k="${line%%=*}"; v="${line#*=}"
+        [ -e "/proc/sys/${k//.//}" ] && echo "$k = $v"
+      done
+    } > "$tmp"
+    if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then
+      ext_backup "$f"
+      cat "$tmp" > "$f"
+      chmod 644 "$f" 2>/dev/null
+      sysctl --system >/dev/null 2>&1 || true
+      ext_change "sysctl5" "$f" "applied strict L2 sysctl parameters"
+    fi
+    rm -f "$tmp"
+  fi
+
+  # 2) Scan startup files for glibc/loader env-hijack variables (GCONV_PATH, HOSTALIASES, LOCPATH, NLSPATH, LD_CONFIG_FILE).
+  for f in /etc/environment /etc/profile /etc/bash.bashrc /etc/profile.d/*.sh /etc/environment.d/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_shell_comment "$f" "persistence5" ext5_env_hijack_bad || true
+  done
+
+  # 3) Audit runtime $PATH directories for world/group write or non-root ownership.
+  local -a pdirs=()
+  IFS=':' read -ra pdirs <<< "$PATH"
+  for d in "${pdirs[@]}"; do
+    [ -n "$d" ] || continue
+    case "$d" in
+      .|..|./*|../*) ext_todo "persistence5" "Relative entry in root PATH: '$d'" ; continue ;;
+    esac
+    [ -d "$d" ] || continue
+    line=$(stat -c '%U %a' -- "$d" 2>/dev/null)
+    if [ "$(stat -c %u -- "$d" 2>/dev/null)" != "0" ] || [ -n "$(find "$d" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+      case "$d" in
+        /usr/*|/bin|/sbin|/opt/*|/snap/bin)
+          if chown root -- "$d" 2>/dev/null && chmod go-w -- "$d" 2>/dev/null; then ext_change "perms5" "$d" "only root can write to this program folder" "was $line"; continue; fi ;;
+      esac
+      ext_todo "persistence5" "PATH directory has unsafe owner/perms: $d ($line)"
+    fi
+  done
+
+  # 4) Config symlinks inside /etc/{pam.d,sysctl.d,udev/rules.d,modprobe.d,tmpfiles.d} escaping system trees.
+  for d in /etc/pam.d /etc/sysctl.d /etc/udev/rules.d /etc/modprobe.d /etc/tmpfiles.d; do
+    [ -d "$d" ] || continue
+    while IFS= read -r -d '' f <&3; do
+      p=$(readlink -f -- "$f" 2>/dev/null)
+      case "$p" in
+        /tmp/*|/var/tmp/*|/dev/shm/*|/home/*|/root/*)
+          if ext_may_destroy && rm -f -- "$f"; then ext_change "persistence5" "$f" "removed link" "pointed to $p"
+          else ext_todo "persistence5" "Config symlink escapes system dir: $f -> $p"; fi ;;
+      esac
+    done 3< <(find "$d" -maxdepth 2 -type l -print0 2>/dev/null)
+  done
+
+  # 5) Check systemd-logind hardening (RemoveIPC=yes, NAutoVTs=2).
+  if [ -d /etc/systemd ]; then
+    mkdir -p /etc/systemd/logind.conf.d 2>/dev/null
+    f=/etc/systemd/logind.conf.d/99-cpx5.conf
+    if [ ! -f "$f" ]; then
+      printf '[Login]\nRemoveIPC=yes\nNAutoVTs=2\n' > "$f"
+      chmod 644 "$f" 2>/dev/null
+      ext_change "systemd5" "$f" "set logind RemoveIPC=yes and NAutoVTs=2"
+    fi
+  fi
+
+  # 6) Extra validated auditd syscall rules (ptrace, bpf, userfaultfd, kexec_load, unshare, setns) + ENRICHED.
+  if [ -f /etc/audit/auditd.conf ]; then
+    ext_kv /etc/audit/auditd.conf log_format ENRICHED " = " audit5 || true
+    ext_kv /etc/audit/auditd.conf name_format HOSTNAME " = " audit5 || true
+    if grep -Eq '^[[:space:]]*tcp_listen_port[[:space:]]*=' /etc/audit/auditd.conf; then
+      ext_backup /etc/audit/auditd.conf
+      sed -i -E 's/^([[:space:]]*tcp_listen_port[[:space:]]*=)/##\1/' /etc/audit/auditd.conf
+      ext_change "audit5" "/etc/audit/auditd.conf" "network listener switched off"
+    fi
+  fi
+  if command -v auditctl >/dev/null 2>&1 && systemctl is-active --quiet auditd 2>/dev/null; then
+    case "$(auditctl -s 2>/dev/null)" in
+      *"enabled 2"*) ;;
+      *)
+        f=/etc/audit/rules.d/66-cpx5-syscalls.rules
+        if [ ! -f "$f" ]; then
+          tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || tmp=""
+          if [ -n "$tmp" ]; then
+            local arch5="b64"
+            case "$(uname -m 2>/dev/null)" in x86_64|aarch64|ppc64*|s390x|riscv64) arch5="b64" ;; *) arch5="b32" ;; esac
+            for line in \
+              "-a always,exit -F arch=$arch5 -S ptrace -F auid>=1000 -F auid!=4294967295 -k cpx5_ptrace" \
+              "-a always,exit -F arch=$arch5 -S bpf -k cpx5_bpf" \
+              "-a always,exit -F arch=$arch5 -S kexec_load -k cpx5_kexec" \
+              "-a always,exit -F arch=$arch5 -S unshare,setns -F auid>=1000 -F auid!=4294967295 -k cpx5_ns"; do
+              read -ra _p <<< "$line"
+              auditctl "${_p[@]}" >/dev/null 2>&1 && printf '%s\n' "$line" >> "$tmp"
+            done
+            if [ -s "$tmp" ]; then
+              cat "$tmp" > "$f"
+              chmod 640 "$f" 2>/dev/null
+              ext_change "audit5" "$f" "added extra syscall auditd rules (ptrace/bpf/kexec/unshare/setns)"
+            fi
+            rm -f "$tmp"
+          fi
+        fi ;;
+    esac
+  fi
+
+  # 7) UFW audit for active ALLOW rules exposing high-risk ports to Anywhere.
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    for p in 21 22 23 139 161 445 2049 2375 3306 3389 5432 5601 5900 6379 6443 9200 10250 11211 27017; do
+      ext_port_required "$p" tcp && continue
+      ufw status 2>/dev/null | grep -Eq "^$p(/tcp)?[[:space:]].*ALLOW.*Anywhere" || continue
+      if ext_may_destroy; then
+        ufw --force delete allow "$p/tcp" >/dev/null 2>&1
+        ufw --force delete allow "$p" >/dev/null 2>&1
+      fi
+      if ufw status 2>/dev/null | grep -Eq "^$p(/tcp)?[[:space:]].*ALLOW.*Anywhere"; then
+        ext_todo "firewall5" "UFW lets everyone reach port $p, which the README did not list"
+      else
+        ext_change "firewall5" "port $p" "closed" "the README did not list it"
+      fi
+    done
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX5-3: Extra services (Memcached, Elasticsearch, Grafana, Jenkins,
+#         Samba/vsftpd/CUPS extras), pip/npm/gem audit, classic snaps,
+#         Flatpak host overrides, AppArmor unconfined, ClamAV/AIDE
+# ---------------------------------------------------------------------
+ext5_apps_services_deep() {
+  echo -e "\n${CPX_CYAN}--- CPX5: Memcached/ES/Grafana/Jenkins, Samba/FTP/CUPS extras, pip/npm, snaps/flatpak, AppArmor unconfined ---${N}"
+  local f d h ch line u uid
+
+  # 1) Memcached, Elasticsearch, Grafana, Jenkins hardening.
+  f=/etc/memcached.conf
+  if [ -f "$f" ] && [ "${REQ_MEMCACHED:-no}" != "yes" ]; then
+    if ! grep -Eq '^-l[[:space:]]+127[.]0[.]0[.]1' "$f"; then
+      ext_backup "$f"
+      if grep -Eq '^-l[[:space:]]+' "$f"; then
+        sed -i -E 's/^-l[[:space:]]+.*/-l 127.0.0.1/' "$f"
+      else
+        ext_append_line "$f" "-l 127.0.0.1"
+      fi
+      ext_change "memcached5" "$f" "bound Memcached to 127.0.0.1"
+      ext_restart_or_restore memcached "$f" || true
+    fi
+  fi
+  f=/etc/elasticsearch/elasticsearch.yml
+  if [ -f "$f" ] && [ "${REQ_ELASTIC:-no}" != "yes" ]; then
+    if grep -Eq '^[[:space:]]*network[.]host:[[:space:]]*(0[.]0[.]0[.]0|"?::"?)' "$f"; then
+      ext_backup "$f"
+      sed -i -E 's/^([[:space:]]*network[.]host:)[[:space:]]*.*/\1 127.0.0.1/' "$f"
+      ext_change "elastic5" "$f" "bound Elasticsearch to 127.0.0.1"
+    fi
+    grep -Eq '^[[:space:]]*xpack[.]security[.]enabled:[[:space:]]*true' "$f" || ext_todo "elastic5" "Elasticsearch xpack.security.enabled not confirmed true in $f"
+  fi
+  f=/etc/grafana/grafana.ini
+  if [ -f "$f" ]; then
+    ext_ini_set "$f" users allow_sign_up false grafana5 || true
+    ext_ini_set "$f" auth.anonymous enabled false grafana5 || true
+  fi
+  if [ -f /var/lib/jenkins/config.xml ] && grep -q '<useSecurity>false</useSecurity>' /var/lib/jenkins/config.xml; then
+    ext_todo "jenkins5" "CRITICAL: Jenkins has <useSecurity>false</useSecurity> (unauthenticated RCE!)"
+  fi
+
+  # 2) Samba client/server protocol extras + vsftpd extra flags + /etc/ftpusers system accounts.
+  f=/etc/samba/smb.conf
+  if [ -f "$f" ]; then
+    ch=0
+    ext_ini_set "$f" global "client min protocol" SMB2 samba5 && ch=1 || true
+    ext_ini_set "$f" global "client signing" mandatory samba5 && ch=1 || true
+    ext_ini_set "$f" global "deadtime" 15 samba5 && ch=1 || true
+    if [ "$ch" -eq 1 ]; then
+      if ! command -v testparm >/dev/null 2>&1 || testparm -s "$f" >/dev/null 2>&1; then
+        ext_restart_or_restore smbd "$f" || true
+      else
+        ext_todo "samba5" "testparm rejected $f after CPX5 changes; review before restarting smbd"
+      fi
+    fi
+  fi
+  f=/etc/vsftpd.conf
+  if [ -f "$f" ] && [ "${TRAINING_ROUND2:-no}" != "yes" ]; then
+    ch=0
+    ext_kv "$f" connect_from_port_20 YES "=" ftp5 && ch=1 || true
+    ext_kv "$f" log_ftp_protocol YES "=" ftp5 && ch=1 || true
+    ext_kv "$f" dual_log_enable YES "=" ftp5 && ch=1 || true
+    ext_kv "$f" pam_service_name vsftpd "=" ftp5 && ch=1 || true
+    [ "$ch" -eq 1 ] && ext_restart_or_restore vsftpd "$f" || true
+  fi
+  if [ -f /etc/ftpusers ]; then
+    local added_ftp=0 backed_ftp=0
+    while IFS=: read -r u _ uid _ <&3; do
+      [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -lt 1000 ] || continue
+      [ "$u" = "ftp" ] && continue
+      if ! grep -qxF "$u" /etc/ftpusers; then
+        if [ "$backed_ftp" -eq 0 ]; then ext_backup /etc/ftpusers; backed_ftp=1; fi
+        printf '%s\n' "$u" >> /etc/ftpusers
+        added_ftp=$((added_ftp + 1))
+      fi
+    done 3< /etc/passwd
+    [ "$added_ftp" -gt 0 ] && ext_change "ftp5" "/etc/ftpusers" "blocked $added_ftp system account(s) (UID<1000) from FTP login"
+  fi
+  if [ -f /etc/cups/cupsd.conf ] && [ "${REQ_PRINTING:-no}" != "yes" ]; then
+    ext_kv /etc/cups/cupsd.conf WebInterface No " " cups5 || true
+  fi
+
+  # 3) Global pip / npm offensive package audit (report-only).
+  local bad_py='^(impacket|pwntools|pypykatz|lsassy|certipy|bloodhound|crackmapexec|netexec|responder|sqlmap|frida|scapy)$'
+  if command -v pip3 >/dev/null 2>&1; then
+    line=$(pip3 list --format=freeze 2>/dev/null | cut -d= -f1 | grep -iE "$bad_py" | tr '\n' ' ')
+    for u in $line; do
+      ext_tool_required "$u" && continue
+      if ext_may_destroy && { pip3 uninstall -y "$u" >/dev/null 2>&1 || pip3 uninstall -y --break-system-packages "$u" >/dev/null 2>&1; } && ! pip3 show "$u" >/dev/null 2>&1; then
+        ext_change "packages5" "pip:$u" "uninstalled" "attack tool"
+      else
+        ext_todo "packages5" "Attack tool installed with pip: $u - remove it: sudo pip3 uninstall $u"
+      fi
+    done
+  fi
+  if command -v npm >/dev/null 2>&1; then
+    line=$(npm list -g --depth=0 2>/dev/null | grep -iE '(ngrok|localtunnel|http-server|serve|wetty|gotty|chisel)' | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "packages5" "Risky global npm package(s) installed: ${line:0:200}"
+  fi
+
+  # 4) Classic snaps & Flatpak dangerous overrides.
+  if command -v snap >/dev/null 2>&1; then
+    line=$(snap list 2>/dev/null | awk 'NR>1 && $NF ~ /classic/ {print $1}' | tr '\n' ' ')
+    [ -n "$line" ] && ext_note "snap5" "Snaps without a sandbox (classic): $line"
+  fi
+  while IFS= read -r h <&4; do
+    d="$h/.local/share/flatpak/overrides"
+    [ -d "$d" ] || continue
+    line=$(grep -RniE '(filesystems=host|filesystems=/|system-bus)' "$d" 2>/dev/null | head -n 5 | tr '\n' ' ')
+    [ -n "$line" ] && ext_todo "flatpak5" "Permissive Flatpak override(s) in $d: ${line:0:220}"
+  done 4< <(ext_homes)
+
+  # 5) AppArmor unconfined network-facing daemons report + ClamAV / AIDE status.
+  if command -v aa-unconfined >/dev/null 2>&1 && systemctl is-active --quiet apparmor 2>/dev/null; then
+    line=$(aa-unconfined 2>/dev/null | grep 'not confined' | grep -vE '(systemd-|NetworkManager|wpa_supplicant|avahi|dhclient|sshd)' | head -n 10 | tr '\n' ' ')
+    [ -n "$line" ] && ext_note "apparmor5" "Network services without an AppArmor profile: ${line:0:260}"
+  fi
+  if command -v aide >/dev/null 2>&1 && [ ! -f /var/lib/aide/aide.db ]; then
+    ext_note "integrity5" "AIDE has no database yet (sudo aideinit creates it)"
+  fi
+
+
+  # 6) Check /etc/grub.d permissions & stray forwarding sockets in /tmp /run/user.
+  mkdir -p /var/log/cp-ext 2>/dev/null || true
+  {
+    echo "=== CPX5 Supplemental Surface Report ($(date '+%F %T')) ==="
+    echo "--- Suspicious /tmp & /run/user Sockets ---"
+    find /tmp /var/tmp /run/user -maxdepth 3 -type s 2>/dev/null | head -n 40 || true
+    echo "--- Active SSH/GPG Agents & Dev Servers ---"
+    ps -ef 2>/dev/null | grep -iE '(ssh-agent|gpg-agent|socat|http\.server|jupyter|code-server|flask|uvicorn|x2go|x0vnc)' | grep -v grep | head -n 20 || true
+    echo "--- /etc/subuid & /etc/subgid ---"
+    cat /etc/subuid /etc/subgid 2>/dev/null | head -n 30 || true
+  } > "$CPX5_REPORT" 2>/dev/null || true
+  chmod 600 "$CPX5_REPORT" 2>/dev/null || true
+  log "[CPX5] supplemental surface report written to $CPX5_REPORT"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# CPX5 Entry Points
+# ---------------------------------------------------------------------
+sec_ext5_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  if [ "${CPX_RAN:-no}" != "yes" ] && [ "${CPX2_RAN:-no}" != "yes" ] && [ "${CPX3_RAN:-no}" != "yes" ] && [ "${CPX4_RAN:-no}" != "yes" ]; then
+    ask "Run Extension Pack v5 (CPX5: sudo subtle bypasses, L2 sysctl, env hijacks, PATH audit, Memcached/ES/Grafana/Jenkins, pip/npm, AppArmor unconfined)?" "Y" || return 0
+    ext_init
+  fi
+  echo -e "\n${Y}=== Extension Pack v5 (CPX5): strict L2 & app-layer hardening ===${N}"
+  for step in ext5_auth_sudo_ssh_deep ext5_kernel_env_fw_deep ext5_apps_services_deep; do
+    declare -F "$step" >/dev/null 2>&1 || continue
+    "$step" || ext_fail "$step" "CPX5 step reported an error"
+  done
+  CPX5_RAN="yes"
+  log "[CPX5] completed (cumulative ledger: $CPX_CHANGES changes, $CPX_TODOS todos, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext5_health() {
+  local prev_p="${CPX_HC_PASS:-0}" prev_f="${CPX_HC_FAIL:-0}" p5 f5
+  [ "${CPX5_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== Extension Pack v5 (CPX5) read-back verification ===${N}"
+  if [ -e /proc/sys/net/ipv4/conf/all/drop_gratuitous_arp ]; then
+    if [ "$(sysctl -n net.ipv4.conf.all.drop_gratuitous_arp 2>/dev/null)" = "1" ]; then
+      ext_hc "CPX5 sysctl drop_gratuitous_arp = 1" PASS
+    else
+      ext_hc "CPX5 sysctl drop_gratuitous_arp = 1" FAIL "not 1"
+    fi
+  fi
+  if [ -f /etc/cron.allow ]; then
+    if [ ! -e /etc/cron.deny ]; then ext_hc "CPX5 /etc/cron.deny absent when cron.allow exists" PASS
+    else ext_hc "CPX5 /etc/cron.deny absent when cron.allow exists" FAIL "cron.deny present"; fi
+  fi
+  if [ -f /etc/hosts ]; then
+    if grep -Eq '^[[:space:]]*127[.]0[.]0[.]1[[:space:]].*\blocalhost\b' /etc/hosts; then ext_hc "CPX5 /etc/hosts contains 127.0.0.1 localhost" PASS
+    else ext_hc "CPX5 /etc/hosts contains 127.0.0.1 localhost" FAIL "missing"; fi
+  fi
+  if [ -s "$CPX5_REPORT" ]; then ext_hc "CPX5 supplemental surface report written" PASS "$CPX5_REPORT"
+  else ext_hc "CPX5 supplemental surface report written" FAIL "missing"; fi
+  p5=$((CPX_HC_PASS - prev_p))
+  f5=$((CPX_HC_FAIL - prev_f))
+  echo "  CPX5 Verification: $p5 passed, $f5 failed  (report: $CPX5_REPORT)"
+  log "[CPX5] verification: $p5 passed, $f5 failed"
+  return 0
+}
+# ===================== END OF EXTENSION PACK V5 (CPX5) =====================
 
 # ---------------------------------------------------------------------
 # EXECUTE MODULES (core modules + Extension Pack)
@@ -12073,6 +15838,11 @@ sec_browser
 sec_defenses
 sec_ext_pre
 sec_ext_aggressive
+sec_ext2_aggressive
+sec_ext3_aggressive
+sec_ext4_aggressive
+sec_ext5_aggressive
+sec_ext6_aggressive
 sec_upgrade
 sec_guide_108_audit
 sec_training_round2_exact
@@ -12082,6 +15852,11 @@ sec_health
 sec_known_points
 sec_verify
 sec_ext_health
+sec_ext2_health
+sec_ext3_health
+sec_ext4_health
+sec_ext5_health
+sec_ext6_health
 ext_start_background_upgrade
 
 echo -e "\n${G}====================================================${N}"
