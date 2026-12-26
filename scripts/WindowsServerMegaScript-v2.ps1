@@ -1589,6 +1589,73 @@ try {
         & reg.exe export "HKLM\$rk" "$rf" /y 2>&1 | Out-Null
     }
     Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Select-Object Name, State, StartMode, StartName, PathName | Export-Csv (Join-Path $rb 'services-before.csv') -NoTypeInformation
+    # VM safety: remember how this machine starts and goes online, so the last check can put it back (Invoke-CpxSafetyCheck).
+    $script:CpStartBefore = @{}
+    try {
+        foreach ($cpSk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue)) {
+            $cpSt = $cpSk.GetValue('Start', $null)
+            if ($null -ne $cpSt) { $script:CpStartBefore["$($cpSk.PSChildName)"] = "$cpSt|$($cpSk.GetValue('Type', 0))" }
+        }
+        @('"Name","Start","Type"') + @($script:CpStartBefore.Keys | Sort-Object | ForEach-Object { '"{0}","{1}"' -f $_, ($script:CpStartBefore[$_] -replace '\|', '","') }) |
+            Set-Content -LiteralPath (Join-Path $rb 'service-start-before.csv') -Encoding ASCII -ErrorAction Stop
+    } catch { Warn "VM safety: could not save the service start types: $($_.Exception.Message)" }
+    # The complete start-up settings of Windows. HOW_TO_RUN tells how to copy this file back when the VM does not start.
+    try {
+        $cpHive = Join-Path $rb 'SYSTEM.hiv'
+        & reg.exe save 'HKLM\SYSTEM' $cpHive /y 2>&1 | Out-Null
+        if (Test-Path -LiteralPath $cpHive) { & icacls.exe $cpHive /inheritance:r /grant '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' 2>&1 | Out-Null }
+    } catch {}
+    $script:CpRouteBefore = @(); $script:CpDnsBefore = @()
+    try {
+        $script:CpRouteBefore = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { "$($_.NextHop)" -ne '0.0.0.0' } | Select-Object InterfaceIndex, NextHop, RouteMetric)
+        $script:CpDnsBefore = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { @($_.ServerAddresses).Count -gt 0 } | Select-Object InterfaceIndex, ServerAddresses)
+        @($script:CpRouteBefore | ForEach-Object { "gateway $($_.NextHop) on interface $($_.InterfaceIndex)" }) + @($script:CpDnsBefore | ForEach-Object { "DNS $(@($_.ServerAddresses) -join ' ') on interface $($_.InterfaceIndex)" }) |
+            Set-Content -LiteralPath (Join-Path $rb 'network-before.txt') -Encoding ASCII -ErrorAction SilentlyContinue
+    } catch {}
+    # A full disk or too little memory freezes a VM: leave the big downloads out then.
+    $script:CpLowMemory = $false
+    try {
+        $cpFree = [math]::Round((New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB, 1)
+        if ($cpFree -lt 3) {
+            $SkipWindowsUpdateInstall = $true; $SkipAppUpdates = $true; $DoAppUpdates = $false
+            Warn "Only $cpFree GB free on drive C: update downloads are left out so the disk cannot fill up. Free some space, then install updates in Settings."
+        }
+    } catch {}
+    try {
+        $cpMem = [math]::Round([double](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 1)
+        if ($cpMem -gt 0 -and $cpMem -lt 2.5) {
+            $script:CpLowMemory = $true
+            Info "This VM has only $cpMem GB of memory: the background virus scan is left out (run a quick scan yourself when the updates are done)."
+        }
+    } catch {}
+    # A click into this window would pause the script (QuickEdit), and a VM that goes to sleep looks frozen.
+    try {
+        if (-not ('CpConsole' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CpConsole {
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint m);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint m);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint f);
+    static uint old; static bool saved;
+    public static void Begin() {
+        SetThreadExecutionState(0x80000003);
+        uint m; IntPtr h = GetStdHandle(-10);
+        if (GetConsoleMode(h, out m)) { old = m; saved = true; SetConsoleMode(h, (m & ~0x40u) | 0x80u); }
+    }
+    public static void End() {
+        SetThreadExecutionState(0x80000000);
+        if (saved) SetConsoleMode(GetStdHandle(-10), old);
+    }
+}
+'@
+        }
+        [CpConsole]::Begin()
+    } catch {}
+    & powercfg.exe /change standby-timeout-ac 0 2>&1 | Out-Null
+    & powercfg.exe /change hibernate-timeout-ac 0 2>&1 | Out-Null
     Get-SmbShare -ErrorAction SilentlyContinue | Select-Object Name, Path | Export-Csv (Join-Path $rb 'shares-before.csv') -NoTypeInformation
     if (-not $IsDomainController) {
         Get-LocalUser -ErrorAction SilentlyContinue | Select-Object Name, Enabled, PasswordRequired, PasswordExpires, SID | Export-Csv (Join-Path $rb 'local-users-before.csv') -NoTypeInformation
@@ -2570,7 +2637,7 @@ if (Confirm-Prompt "Sweep IFEO debugger hijacks, WMI subscriptions, Scheduled Ta
     foreach ($base in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options') {
         Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {
             $d = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).Debugger
-            if ($d -and ($d -match 'cmd\.exe|powershell|nc\.exe|wscript|cscript|mshta|\\Temp\\|\\Users\\|AppData' -or $_.PSChildName -in @('sethc.exe','utilman.exe','osk.exe','magnify.exe','narrator.exe','displayswitch.exe','atbroker.exe'))) {
+            if ($d -and ($d -match 'cmd\.exe|powershell|\bnc\.exe|wscript|cscript|mshta|\\Temp\\|\\Users\\|AppData' -or $_.PSChildName -in @('sethc.exe','utilman.exe','osk.exe','magnify.exe','narrator.exe','displayswitch.exe','atbroker.exe'))) {
                 Remove-ItemProperty $_.PSPath -Name Debugger -ErrorAction SilentlyContinue
                 Info "Cleaned IFEO debugger hijack on $($_.PSChildName) (was: $d)"
             }
@@ -2632,7 +2699,7 @@ if (Confirm-Prompt "Sweep IFEO debugger hijacks, WMI subscriptions, Scheduled Ta
         $props = Get-ItemProperty $rk -ErrorAction SilentlyContinue
         if ($props) {
             foreach ($p in $props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' }) {
-                if ($p.Value -match '\\Users\\|\\Temp\\|AppData|\.vbs|\.bat|\.ps1|cmd\.exe|powershell|nc\.exe' -and $p.Value -notmatch 'CCS|CyberPatriot') {
+                if ($p.Value -match '\\Users\\|\\Temp\\|AppData|\.vbs|\.bat|\.ps1|cmd\.exe|powershell|\bnc\.exe' -and $p.Value -notmatch 'CCS|CyberPatriot') {
                     Remove-ItemProperty -Path $rk -Name $p.Name -ErrorAction SilentlyContinue
                     Info "Removed startup run entry $($p.Name) = $($p.Value)"
                 }
@@ -2640,7 +2707,7 @@ if (Confirm-Prompt "Sweep IFEO debugger hijacks, WMI subscriptions, Scheduled Ta
         }
     }
 
-    $VMServices = @('VSS','swprv','VMTools','VGAuthService','VBoxService','vmicvss','vmicguestinterface','vmicheartbeat','vmicshutdown','vmictimesync','vmicvmsession','vmicrdv','vmickvpexchange','vmms','vmcompute','vm3dservice','vmware-vmci','qemu-ga','QEMU-GA','spice-vdagent','CCSClient')
+    $VMServices = @('xenagent','xensvc','prl_tools','prl_tools_service','spice-agent','vdservice','VSS','swprv','VMTools','VGAuthService','VBoxService','vmicvss','vmicguestinterface','vmicheartbeat','vmicshutdown','vmictimesync','vmicvmsession','vmicrdv','vmickvpexchange','vmms','vmcompute','vm3dservice','vmware-vmci','qemu-ga','QEMU-GA','spice-vdagent','CCSClient')
     Get-CimInstance Win32_Service | Where-Object { $_.StartMode -ne 'Disabled' -and $_.PathName -match '\\Users\\|\\Temp\\|AppData|\\Windows\\Tasks|\\PerfLogs|(^|[\\"])(nc|ncat|netcat|nc64)\.exe' } | ForEach-Object {
         if ($_.Name -notin $KeepServices -and $_.Name -notin $VMServices -and $_.Name -notmatch 'CCS|CyberPatriot') {
             Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
@@ -2699,7 +2766,7 @@ if (Confirm-Prompt "Sweep IFEO debugger hijacks, WMI subscriptions, Scheduled Ta
             $pr = Get-ItemProperty -LiteralPath $kp -ErrorAction SilentlyContinue
             if (-not $pr) { continue }
             foreach ($pp in @($pr.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
-                if ("$($pp.Value)" -match '\\Users\\|\\Temp\\|AppData|\.vbs|\.bat|\.ps1|cmd\.exe|powershell|nc\.exe' -and "$($pp.Value)" -notmatch 'CCS|CyberPatriot') {
+                if ("$($pp.Value)" -match '\\Users\\|\\Temp\\|AppData|\.vbs|\.bat|\.ps1|cmd\.exe|powershell|\bnc\.exe' -and "$($pp.Value)" -notmatch 'CCS|CyberPatriot') {
                     Remove-ItemProperty -LiteralPath $kp -Name $pp.Name -ErrorAction SilentlyContinue
                     Info "Removed run entry '$($pp.Name)' = $($pp.Value) from profile $hiveName"
                 }
@@ -2838,6 +2905,8 @@ if (Confirm-Prompt "Configure automatic Windows Updates, Browser Policies (Chrom
         $wuBody = @'
 $ErrorActionPreference = 'Continue'
 $log = 'C:\CP-Notes\wu-install.log'
+try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch {}
+function Test-Room($gb) { $f = 99; try { $f = (New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB } catch {}; if ($f -lt $gb) { L ('Stopped: only {0:n1} GB free on drive C. Free some space, then use Settings > Windows Update.' -f $f); exit 0 } }
 function L($m) { "$((Get-Date).ToString('s')) $m" | Out-File -FilePath $log -Append -Encoding ASCII }
 try {
     $session = New-Object -ComObject Microsoft.Update.Session
@@ -2854,12 +2923,14 @@ try {
     }
     $dl = $session.CreateUpdateDownloader()
     $dl.Updates = $toDownload
+    Test-Room 3
     L 'Downloading...'
     [void]$dl.Download()
     $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
     foreach ($u in $found.Updates) { if ($u.IsDownloaded) { [void]$toInstall.Add($u) } }
     L ("Installing {0} downloaded update(s)..." -f $toInstall.Count)
     if ($toInstall.Count -gt 0) {
+        Test-Room 2
         $inst = $session.CreateUpdateInstaller()
         $inst.Updates = $toInstall
         $res = $inst.Install()
@@ -3817,6 +3888,22 @@ function Read-CpxRegistryPol([string]$Path) {
     return , $out
 }
 
+function Test-CpxFwRuleText([string]$Text) {
+    # An inbound rule in registry form (v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=4444|App=...|). Returns why it is unsafe, or $null.
+    if ($Text -notmatch '(?i)\|Action=Allow\|' -or $Text -notmatch '(?i)\|Dir=In\|' -or $Text -match '(?i)\|Active=FALSE\|') { return $null }
+    if ($Text -match '(?i)\|Name=CP-|CyberPatriot|\\CCS' -or (Test-CpxKeepSoftware $Text)) { return $null }
+    $app = if ($Text -match '(?i)\|App=([^|]+)') { [Environment]::ExpandEnvironmentVariables($Matches[1]) } else { '' }
+    if ($app -match '(?i)\\(nc|nc64|ncat|netcat|socat|psexec|psexec64|psexesvc|paexec|chisel|ngrok|frpc|frps|tvnserver|winvnc|vncserver|radmin|anydesk|teamviewer|tftpd32|tftpd64)\.exe$') { return 'hacking/remote-access tool' }
+    if ($app -match '(?i)^[a-z]:\\(users\\|temp\\|windows\\temp\\|perflogs\\|\$recycle\.bin\\)') { return 'program in a user-writable folder' }
+    $proto = if ($Text -match '(?i)\|Protocol=(\d+)\|') { $Matches[1] } else { '' }
+    $ports = @([regex]::Matches($Text, '(?i)\|LPort(?:2_10)?=([^|]+)') | ForEach-Object { $_.Groups[1].Value })
+    if (-not $app -and $ports.Count -eq 0 -and $proto -in @('', '6', '17') -and $Text -notmatch '(?i)\|(Svc|AppPkgId|RA4|RA42|RMauth|TTK)=') { return 'opens every inbound port' }
+    $allowed = @(@(Get-CpxVar 'AllowedPorts' @()) | Where-Object { $_ })
+    $bad = @($ports | Where-Object { $_ -in @('23', '69', '512', '513', '514', '1337', '4444', '5554', '5800', '5900', '5901', '6666', '6667', '12345', '31337') -and -not (Test-AllowedPortFilter -AllowedSpecs $allowed -LocalPort $_ -Protocol $proto) })
+    if ($bad.Count -gt 0 -and $bad.Count -eq $ports.Count) { return "opens insecure port $($bad -join ', ')" }
+    return $null
+}
+
 function Test-CpxWeakPolEntry([string]$Key, [string]$Name, $Data) {
     # Known-weak policy entries that undo common hardening (returns a reason or $null).
     $k = $Key.ToLowerInvariant(); $n = $Name.ToLowerInvariant()
@@ -3834,6 +3921,11 @@ function Test-CpxWeakPolEntry([string]$Key, [string]$Name, $Data) {
     if ($k -eq 'software\policies\microsoft\windows\windowsupdate' -and $n -in @('disablewindowsupdateaccess', 'donotconnecttowindowsupdateinternetlocations') -and $num -eq 1) { return 'policy blocks Windows Update' }
     if ($k -like 'software\policies\microsoft\windows\powershell\*' -and $n -in @('enablescriptblocklogging', 'enablemodulelogging', 'enabletranscripting') -and $num -eq 0) { return 'policy disables PowerShell logging' }
     if ($k -like 'software\policies\microsoft\windowsfirewall\*' -and $n -eq 'enablefirewall' -and $num -eq 0) { return 'policy turns the firewall off' }
+    if ($k -eq 'software\policies\microsoft\windowsfirewall\firewallrules') { $fwWhy = Test-CpxFwRuleText "$Data"; if ($fwWhy) { return "policy firewall rule: $fwWhy" } }
+    if ($k -match '^software\\policies\\microsoft\\windowsfirewall\\\w+profile\\(authorizedapplications|globallyopenports)\\list$' -and -not (Test-CpxKeepSoftware "$Name")) {
+        $fp = "$Name" -split ':'
+        if ($k -notmatch 'globallyopenports' -or $fp.Count -lt 2 -or -not (Test-AllowedPortFilter -AllowedSpecs @(@(Get-CpxVar 'AllowedPorts' @()) | Where-Object { $_ }) -LocalPort $fp[0] -Protocol $fp[1])) { return 'policy lets a program or port through the firewall' }
+    }
     if ($k -eq 'software\policies\microsoft\edge' -and $n -in @('smartscreenenabled', 'smartscreenpuaenabled') -and $num -eq 0) { return 'policy disables Edge SmartScreen' }
     if ($k -eq 'software\policies\google\chrome' -and $n -eq 'safebrowsingprotectionlevel' -and $num -eq 0) { return 'policy disables Chrome Safe Browsing' }
     if ($k -eq 'software\policies\microsoft\windows nt\terminal services' -and $n -in @('fallowunsolicited', 'fallowunsolicitedfullcontrol', 'fallowtogethelp', 'fallowfullcontrol') -and $num -eq 1) { return 'policy enables Remote Assistance' }
@@ -3946,6 +4038,15 @@ function Repair-CpxGptTmpl {
             elseif ($k -ieq 'LSAAnonymousNameLookup' -and $v -ne 0) { $new = 0 }
             elseif ($k -ieq 'EnableGuestAccount' -and $v -ne 0) { $new = 0 }
             if ($null -ne $new) { $lines[$i] = "$k = $new"; $notes.Add("$k $v->$new") }
+        } elseif ($section -eq 'Kerberos Policy' -and $ln -match '^\s*(?<k>\w+)\s*=\s*(?<v>-?\d+)\s*$') {
+            # Log-on tickets: 10 hours, renewable for 7 days, service tickets 600 minutes, clocks 5 minutes apart
+            $k = $Matches['k']; $v = [int64]$Matches['v']; $new = $null
+            if ($k -ieq 'MaxTicketAge' -and ($v -le 0 -or $v -gt 10)) { $new = 10 }
+            elseif ($k -ieq 'MaxRenewAge' -and ($v -le 0 -or $v -gt 7)) { $new = 7 }
+            elseif ($k -ieq 'MaxServiceAge' -and ($v -le 0 -or $v -gt 600)) { $new = 600 }
+            elseif ($k -ieq 'MaxClockSkew' -and ($v -lt 0 -or $v -gt 5)) { $new = 5 }
+            elseif ($k -ieq 'TicketValidateClient' -and $v -ne 1) { $new = 1 }
+            if ($null -ne $new) { $lines[$i] = "$k = $new"; $notes.Add("$k $v->$new") }
         } elseif ($section -eq 'Registry Values' -and $ln -match '^\s*(?<k>MACHINE\\[^=]+?)\s*=\s*(?<t>\d+)\s*,(?<v>.*)$') {
             $full = $Matches['k']; $t = [int]$Matches['t']; $v = $Matches['v']
             $rel = $full.Substring(8)
@@ -3990,7 +4091,7 @@ function Repair-CpxGptTmpl {
 function Repair-CpxServiceSddl([string]$Sddl) {
     # Strips change-config/delete/owner/DAC rights that low-privilege principals hold on a service.
     $lowSidRx = '^(WD|AU|BU|AN|BG|IU|DU|DG|S-1-1-0|S-1-5-11|S-1-5-32-545|S-1-5-7|S-1-5-32-546|S-1-5-4)$'
-    $dangerSvcRights = @('DC', 'SD', 'WD', 'WO', 'GA', 'GW')
+    $dangerSvcRights = @('DC', 'SD', 'WD', 'WO', 'GA', 'GW', 'KA', 'FA')
     $aceRx = '\((?<t>[A-Z]+);(?<f>[^;]*);(?<r>[^;]*);(?<o>[^;]*);(?<io>[^;]*);(?<s>[^;\)]*)\)'
     $result = [pscustomobject]@{ Sddl = $Sddl; Removed = @(); HexRisk = @() }
     if (-not $Sddl -or $Sddl -notmatch 'D:') { return $result }
@@ -4069,6 +4170,262 @@ function Get-CpxHostsPlan([string[]]$Lines) {
         $kept.Add("$hl")
     }
     return [pscustomobject]@{ Kept = $kept.ToArray(); Removed = $removed; Other = $other }
+}
+
+# ---------------------------------------------------------------------
+# VM safety check: can this machine still start, log in and go online?
+# Runs last and repairs what is broken. It never restarts the VM.
+# ---------------------------------------------------------------------
+$script:CpxDriversOff = @()
+$script:CpxSafeFixed = @()
+$script:CpxSafeBad = @()
+
+function Add-CpxSafe([bool]$Ok, [string]$Text) {
+    if ($Ok) { $script:CpxSafeFixed += $Text; Add-CpxChange 'VM-Safety' "Repaired: $Text" } else { $script:CpxSafeBad += $Text; Add-CpxTodo "VM SAFETY, fix this before you restart: $Text" }
+}
+
+function Repair-CpxStart([string]$Name, [int]$Want, [string]$Why) {
+    # A service or driver Windows needs that is switched off gets its start type back.
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    if ("$(Get-CpxRegValue $key 'Start')" -ne '4') { return }
+    if ($Want -eq 2 -or $Want -eq 3) {
+        $mode = if ($Want -eq 2) { 'Automatic' } else { 'Manual' }
+        try { Set-Service -Name $Name -StartupType $mode -ErrorAction Stop } catch {}
+    }
+    if ("$(Get-CpxRegValue $key 'Start')" -eq '4') { try { Set-ItemProperty -LiteralPath $key -Name 'Start' -Value $Want -Type DWord -ErrorAction Stop } catch {} }
+    Add-CpxSafe ("$(Get-CpxRegValue $key 'Start')" -ne '4') "$Name was switched off ($Why)"
+}
+
+function Invoke-CpxSafetyCheck {
+    if (-not $script:CpxRan) { return }
+    $script:CpxSafeFixed = @(); $script:CpxSafeBad = @()
+    Write-Host "`nVM safety check: can this machine still start, log in and go online?" -ForegroundColor Cyan
+    $before = @{}
+    $snap = Get-CpxVar 'CpStartBefore' $null
+    if ($snap -is [hashtable]) { $before = $snap }
+    $svcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+    $smK = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $winDir = "$env:SystemRoot"
+
+    # 1. Services without which Windows does not start, does not log in or does not go online, with what they need
+    try {
+        $must = [ordered]@{
+            RpcSs = 2; DcomLaunch = 2; RpcEptMapper = 2; LSM = 2; Power = 2; PlugPlay = 3; gpsvc = 2; ProfSvc = 2; Winmgmt = 2; nsi = 2; BFE = 2; mpssvc = 2
+            Dhcp = 2; Dnscache = 2; SamSs = 2; EventLog = 2; EventSystem = 2; CryptSvc = 2; UserManager = 2; CoreMessagingRegistrar = 2; SystemEventsBroker = 2
+            BrokerInfrastructure = 2; TimeBrokerSvc = 3; Schedule = 2; LanmanWorkstation = 2; StateRepository = 3; AppXSvc = 3; TrustedInstaller = 3; msiserver = 3
+            Appinfo = 3; NlaSvc = 2; netprofm = 3; KeyIso = 3; VaultSvc = 3; sppsvc = 2; ClipSVC = 3; camsvc = 3; DeviceInstall = 3; DsmSvc = 3; hidserv = 3
+            TextInputManagementService = 2; TabletInputService = 3; Wcmsvc = 2; netman = 3
+        }
+        if ($script:CpxIsDC) { foreach ($sn in @('NTDS', 'Kdc', 'Netlogon', 'DNS', 'DFSR', 'ADWS', 'W32Time', 'IsmServ')) { $must[$sn] = 2 } }
+        # Virtual machine tools, required services and the scoring client: only when they were on before
+        $extra = @($before.Keys | Where-Object { $_ -match '^(?i)(VMTools|VGAuthService|vm3dservice|VBoxService|vmic\w+|qemu-ga|spice-agent|vdservice|xenagent|xensvc|prl_\w+|CCS\w*|CyberPatriot\w*)$' })
+        $extra += @(Get-CpxVar 'CpSvcBefore' @()) + @(Get-CpxVar 'KeepServices' @())
+        foreach ($sn in @($extra | Where-Object { $_ })) {
+            $old = "$($before["$sn"])" -replace '\|.*$', ''
+            if ($old -and $old -ne '4' -and -not $must.Contains("$sn")) { $must["$sn"] = [int]$old }
+        }
+        $driverStart = @{ Afd = 1; Tdx = 1; nsiproxy = 1; mpsdrv = 3; HTTP = 3; rdbss = 1; mrxsmb = 3; mrxsmb20 = 3; bowser = 3; srvnet = 3; srv2 = 3; NetBT = 1; condrv = 3; ndisuio = 3 }
+        $seen = @{}
+        $queue = [System.Collections.Generic.Queue[string]]::new()
+        foreach ($sn in @($must.Keys)) { $queue.Enqueue("$sn|") }
+        while ($queue.Count -gt 0) {
+            $sn, $for = $queue.Dequeue() -split '\|', 2
+            if (-not $sn -or $seen.ContainsKey($sn)) { continue }
+            $seen[$sn] = $true
+            $key = "$svcRoot\$sn"
+            $now = Get-CpxRegValue $key 'Start'
+            if ($null -eq $now) {
+                if ($before.ContainsKey($sn) -and -not $for) { Add-CpxSafe $false "the service entry of $sn is gone" }
+                continue
+            }
+            $want = "$($before[$sn])" -replace '\|.*$', ''
+            if (-not $want -or $want -eq '4') { $want = if ($must.Contains($sn)) { $must[$sn] } elseif ($driverStart.ContainsKey($sn)) { $driverStart[$sn] } else { 3 } }
+            Repair-CpxStart $sn ([int]$want) $(if ($for) { "$for needs it" } else { 'Windows needs it' })
+            $deps = @(Get-CpxRegValue $key 'DependOnService' | ForEach-Object { $_ } | Where-Object { "$_".Trim() })
+            if ($sn -eq 'LanmanWorkstation' -and @($deps | Where-Object { $_ -ieq 'MRxSmb10' }).Count -gt 0) {
+                $smb1 = "$(Get-CpxRegValue "$svcRoot\mrxsmb10" 'Start')"
+                if ($smb1 -eq '4' -or -not $smb1) {
+                    # SMB1 is off for good: without this change the network client would wait for it and not start.
+                    $deps = @($deps | Where-Object { $_ -ine 'MRxSmb10' })
+                    Set-CpxReg $key 'DependOnService' ([string[]]$deps) 'MultiString' -Area 'VM-Safety'
+                }
+            }
+            foreach ($d in $deps) { if ("$d" -notmatch '^\+' -and "$d" -ine 'mrxsmb10') { $queue.Enqueue("$d|$sn") } }
+        }
+    } catch { Warn "VM safety step 1 (services) error: $($_.Exception.Message)" }
+
+    # 2. Drivers that load at start-up (disk, network, screen ...) and were on before
+    try {
+        foreach ($dn in @($before.Keys)) {
+            $st, $ty = $before[$dn] -split '\|'
+            if ($st -notin @('0', '1') -or $ty -notin @('1', '2', '8')) { continue }
+            if ($dn -match '^(?i)mrxsmb10$' -or $dn -in $script:CpxDriversOff) { continue }
+            $now = Get-CpxRegValue "$svcRoot\$dn" 'Start'
+            if ($null -eq $now) { Add-CpxSafe $false "the entry of the start-up driver $dn is gone (saved in service-start-before.csv)"; continue }
+            if ("$now" -eq '4') { Repair-CpxStart $dn ([int]$st) 'start-up driver' }
+        }
+    } catch { Warn "VM safety step 2 (drivers) error: $($_.Exception.Message)" }
+
+    # 3. Log-on: desktop shell, userinit, authentication packages, start-up check, search path
+    try {
+        $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        $hasExplorer = Test-Path -LiteralPath "$winDir\explorer.exe"
+        $core = "$(Get-CpxRegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'InstallationType')" -eq 'Server Core'
+        $shell = "$(Get-CpxRegValue $wl 'Shell')".Trim()
+        if ($hasExplorer -and -not $core -and $shell -ne 'explorer.exe') {
+            Set-CpxReg $wl 'Shell' 'explorer.exe' 'String' -Area 'VM-Safety'
+            Add-CpxSafe ("$(Get-CpxRegValue $wl 'Shell')" -eq 'explorer.exe') "the desktop program was '$shell'"
+        } elseif (-not $hasExplorer -and $shell -notmatch '(?i)\b(cmd|powershell|sconfig)(\.exe|\.cmd)?\b' -and (Test-Path -LiteralPath "$winDir\System32\cmd.exe")) {
+            # Server Core has no desktop: explorer.exe or an unknown program as shell would show a black screen.
+            Set-CpxReg $wl 'Shell' 'cmd.exe /c "cd /d "%USERPROFILE%" & start cmd.exe /k runonce.exe /AlternateShellStartup"' 'String' -Area 'VM-Safety'
+            Add-CpxSafe ("$(Get-CpxRegValue $wl 'Shell')" -notmatch '^(?i)explorer') 'this Windows has no desktop program, the command window is the shell again'
+        }
+        $ui = "$(Get-CpxRegValue $wl 'Userinit')"
+        if ($ui -notmatch '(?i)userinit\.exe') {
+            Set-CpxReg $wl 'Userinit' "$winDir\system32\userinit.exe," 'String' -Area 'VM-Safety'
+            Add-CpxSafe ("$(Get-CpxRegValue $wl 'Userinit')" -match '(?i)userinit\.exe') "the log-on program was '$ui'"
+        }
+        $lsaK = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+        foreach ($pk in @(@('Authentication Packages', 'msv1_0'), @('Notification Packages', 'scecli'))) {
+            $have = @(Get-CpxRegValue $lsaK $pk[0] | ForEach-Object { $_ } | Where-Object { "$_".Trim() })
+            if (@($have | Where-Object { $_ -ieq $pk[1] }).Count -eq 0) {
+                Set-CpxReg $lsaK $pk[0] ([string[]](@($pk[1]) + $have)) 'MultiString' -Area 'VM-Safety'
+                Add-CpxSafe (@(Get-CpxRegValue $lsaK $pk[0] | ForEach-Object { $_ }) -contains $pk[1]) "$($pk[1]) was missing in '$($pk[0])', nobody could log in"
+            }
+        }
+        $be = @(Get-CpxRegValue $smK 'BootExecute' | ForEach-Object { $_ } | Where-Object { "$_".Trim() })
+        if (@($be | Where-Object { $_ -match '^(?i)autocheck\s+autochk' }).Count -eq 0) { Set-CpxReg $smK 'BootExecute' ([string[]](@('autocheck autochk *') + $be)) 'MultiString' -Area 'VM-Safety' }
+        foreach ($sb in @('Minimal', 'Network')) {
+            if (-not (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$sb")) { Add-CpxTodo "Safe Mode ($sb) is broken: the key HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\$sb is missing. Copy it from a healthy Windows of the same version." }
+        }
+        $envK = "$smK\Environment"
+        $pathNow = "$(Get-CpxRegValue $envK 'Path')"
+        $pathDirs = @($pathNow -split ';' | ForEach-Object { ($_ -replace '(?i)%SystemRoot%|%windir%', $winDir).Trim().Trim('"').TrimEnd('\') } | Where-Object { $_ })
+        $pathAdd = @(foreach ($pd in @('%SystemRoot%\system32', '%SystemRoot%', '%SystemRoot%\System32\Wbem', '%SystemRoot%\System32\WindowsPowerShell\v1.0\')) { if ($pathDirs -notcontains ($pd -replace '%SystemRoot%', $winDir).TrimEnd('\')) { $pd } })
+        if ($pathAdd.Count -gt 0) { Set-CpxReg $envK 'Path' ((@($pathAdd) + @($pathNow -split ';' | Where-Object { $_.Trim() })) -join ';') 'ExpandString' -Area 'VM-Safety' }
+        if ("$(Get-CpxRegValue $envK 'ComSpec')" -notmatch '(?i)\\system32\\cmd\.exe$') { Set-CpxReg $envK 'ComSpec' '%SystemRoot%\system32\cmd.exe' 'ExpandString' -Area 'VM-Safety' }
+        # A command left in the Setup key runs instead of the log-on screen at the next start
+        $setK = 'HKLM:\SYSTEM\Setup'
+        $setCmd = "$(Get-CpxRegValue $setK 'CmdLine')".Trim()
+        if ("$(Get-CpxRegValue $setK 'SetupType')" -notin @('', '0') -and "$(Get-CpxRegValue $setK 'SystemSetupInProgress')" -in @('', '0')) {
+            Set-CpxReg $setK 'SetupType' 0 -Area 'VM-Safety'
+            if ($setCmd) { Set-CpxReg $setK 'CmdLine' '' 'String' -Area 'VM-Safety' }
+            Add-CpxSafe ("$(Get-CpxRegValue $setK 'SetupType')" -eq '0') "the next start would have run '$setCmd' instead of the log-on screen"
+        }
+        # Smart cards only: nobody could log in with a password any more
+        if ("$(Get-CpxRegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'ScForceOption')" -eq '1') {
+            Set-CpxReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'ScForceOption' 0 -Area 'VM-Safety'
+            Add-CpxSafe $true 'log-on was allowed with a smart card only'
+        }
+    } catch { Warn "VM safety step 3 (log-on settings) error: $($_.Exception.Message)" }
+
+    # 4. Rights: a "deny" for everybody, or administrators missing from the log-on right, locks all people out
+    try {
+        $rf = Join-Path $script:CpxBackupDir 'safety-rights.inf'
+        & secedit.exe /export /cfg $rf /areas USER_RIGHTS /quiet 2>&1 | Out-Null
+        $rights = @{}
+        foreach ($ln in @(Get-Content -LiteralPath $rf -ErrorAction Stop)) { if ($ln -match '^\s*(Se\w+)\s*=\s*(.*)$') { $rights[$Matches[1]] = @($Matches[2] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } }
+        $all = '^(?i)(\*S-1-1-0|\*S-1-5-11|\*S-1-5-4|\*S-1-5-32-544|\*S-1-5-32-545|Everyone|Users|Administrators|Authenticated Users|INTERACTIVE)$'
+        $new = [ordered]@{}
+        foreach ($dr in @('SeDenyInteractiveLogonRight', 'SeDenyServiceLogonRight', 'SeDenyBatchLogonRight')) {
+            if (@($rights[$dr] | Where-Object { $_ -match $all }).Count -gt 0) { $new[$dr] = @($rights[$dr] | Where-Object { $_ -notmatch $all }) -join ',' }
+        }
+        if ($rights.Count -gt 0) {
+            if (@($rights['SeInteractiveLogonRight'] | Where-Object { $_ -match '^(?i)(\*S-1-5-32-544|Administrators)$' }).Count -eq 0) { $new['SeInteractiveLogonRight'] = (@('*S-1-5-32-544') + @($rights['SeInteractiveLogonRight'] | Where-Object { $_ })) -join ',' }
+            if (@($rights['SeImpersonatePrivilege'] | Where-Object { $_ -match '^(?i)(\*S-1-5-6|SERVICE)$' }).Count -eq 0) { $new['SeImpersonatePrivilege'] = (@('*S-1-5-19', '*S-1-5-20', '*S-1-5-32-544', '*S-1-5-6') + @($rights['SeImpersonatePrivilege'] | Where-Object { $_ }) | Select-Object -Unique) -join ',' }
+            if (@($rights['SeChangeNotifyPrivilege'] | Where-Object { $_ -match '^(?i)(\*S-1-1-0|Everyone|\*S-1-5-11|\*S-1-5-32-545|Users|Authenticated Users)$' }).Count -eq 0) { $new['SeChangeNotifyPrivilege'] = '*S-1-1-0,*S-1-5-19,*S-1-5-20,*S-1-5-32-544,*S-1-5-32-545' }
+        }
+        if ($new.Count -gt 0) {
+            $rn = Join-Path $script:CpxBackupDir 'safety-rights-new.inf'
+            Set-Content -LiteralPath $rn -Encoding Unicode -ErrorAction Stop -Value (@('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]') + @($new.Keys | ForEach-Object { "$_ = $($new[$_])" }))
+            & secedit.exe /configure /db (Join-Path $script:CpxBackupDir 'safety-rights.sdb') /cfg $rn /areas USER_RIGHTS /quiet 2>&1 | Out-Null
+            Add-CpxSafe ($LASTEXITCODE -eq 0) "user rights that lock people or services out ($(@($new.Keys) -join ', '))"
+        }
+    } catch { Warn "VM safety step 4 (user rights) error: $($_.Exception.Message)" }
+
+    # 5. At least one administrator who can log in, and the person at the keyboard is not switched off
+    if (-not $script:CpxIsDC) {
+        try {
+            $me = "$env:USERNAME"
+            $mine = Get-LocalUser -Name $me -ErrorAction SilentlyContinue
+            if ($mine -and -not $mine.Enabled) { Enable-LocalUser -Name $me -ErrorAction SilentlyContinue; Add-CpxSafe ([bool](Get-LocalUser -Name $me -ErrorAction SilentlyContinue).Enabled) "your own account $me was switched off" }
+            $admGroup = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
+            $adm = @()
+            try { $adm = @(Get-LocalGroupMember -Group $admGroup.Name -ErrorAction Stop | ForEach-Object { "$($_.Name)" }) } catch {
+                # One deleted account in the group makes the normal command fail.
+                $adm = @(& net.exe localgroup "$($admGroup.Name)" 2>$null | Select-Object -Skip 6 | Where-Object { "$_".Trim() -and "$_" -notmatch '^The command' } | ForEach-Object { "$_".Trim() })
+            }
+            $live = @(foreach ($a in $adm) {
+                $dom, $leaf = if ($a -match '^(.+)\\(.+)$') { $Matches[1], $Matches[2] } else { '', $a }
+                if ($dom -and $dom -ine $env:COMPUTERNAME) { $a; continue }
+                $lu = Get-LocalUser -Name $leaf -ErrorAction SilentlyContinue
+                if ($lu -and $lu.Enabled) { $lu.Name }
+            })
+            if ($live.Count -eq 0 -and $mine) {
+                Add-LocalGroupMember -Group $admGroup.Name -Member $me -ErrorAction SilentlyContinue
+                Add-CpxSafe (@(Get-LocalGroupMember -Group $admGroup.Name -ErrorAction SilentlyContinue | Where-Object { ("$($_.Name)" -split '\\')[-1] -ieq $me }).Count -gt 0) "no administrator could log in any more, $me is an administrator again"
+            }
+        } catch { Warn "VM safety step 5 (administrators) error: $($_.Exception.Message)" }
+    }
+
+    # 6. Network: programs may go out, TCP/IP is on, gateway and DNS server are still there
+    try {
+        foreach ($fp in @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { "$($_.DefaultOutboundAction)" -eq 'Block' })) {
+            Set-NetFirewallProfile -Profile $fp.Name -DefaultOutboundAction Allow -ErrorAction SilentlyContinue
+            Add-CpxSafe ("$((Get-NetFirewallProfile -Profile $fp.Name -ErrorAction SilentlyContinue).DefaultOutboundAction)" -ne 'Block') "the $($fp.Name) firewall blocked everything that goes out"
+        }
+        foreach ($nb in @(Get-NetAdapterBinding -ComponentID 'ms_tcpip' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $false })) {
+            Enable-NetAdapterBinding -Name $nb.Name -ComponentID 'ms_tcpip' -ErrorAction SilentlyContinue
+            Add-CpxSafe $true "TCP/IP was off on the network card '$($nb.Name)'"
+        }
+        $routes = @(Get-CpxVar 'CpRouteBefore' @())
+        if ($routes.Count -gt 0) {
+            $getRoute = { @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { "$($_.NextHop)" -ne '0.0.0.0' }).Count -gt 0 }
+            if (-not (& $getRoute)) {
+                try { Start-Service -Name Dhcp -ErrorAction SilentlyContinue } catch {}
+                $rp = Start-Process -FilePath "$winDir\System32\ipconfig.exe" -ArgumentList '/renew' -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
+                if ($rp) { [void]$rp.WaitForExit(30000) }
+                if (-not (& $getRoute)) { foreach ($r in $routes) { New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $r.InterfaceIndex -NextHop "$($r.NextHop)" -ErrorAction SilentlyContinue | Out-Null } }
+                Add-CpxSafe (& $getRoute) "the way to the internet (gateway $($routes[0].NextHop)) was gone"
+            }
+        }
+        foreach ($dn in @(Get-CpxVar 'CpDnsBefore' @())) {
+            $nowDns = @((Get-DnsClientServerAddress -InterfaceIndex $dn.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { $_ })
+            if ($nowDns.Count -eq 0 -and $dn.InterfaceIndex) {
+                Set-DnsClientServerAddress -InterfaceIndex $dn.InterfaceIndex -ServerAddresses @($dn.ServerAddresses) -ErrorAction SilentlyContinue
+                Add-CpxSafe (@((Get-DnsClientServerAddress -InterfaceIndex $dn.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { $_ }).Count -gt 0) "the DNS server ($(@($dn.ServerAddresses) -join ' ')) was gone"
+            }
+        }
+    } catch { Warn "VM safety step 6 (network) error: $($_.Exception.Message)" }
+
+    # 7. Normal users can still read the Windows and program folders
+    try {
+        foreach ($fd in @($winDir, "$winDir\System32", "$env:ProgramFiles")) {
+            if (-not $fd -or -not (Test-Path -LiteralPath $fd)) { continue }
+            $acl = Get-Acl -LiteralPath $fd -ErrorAction Stop
+            $read = @($acl.Access | Where-Object { "$($_.AccessControlType)" -eq 'Allow' -and "$($_.IdentityReference)" -match '(?i)\\Users$|^Everyone$|Authenticated Users$|S-1-5-32-545|S-1-1-0|S-1-5-11' })
+            if ($read.Count -gt 0 -or @($acl.Access).Count -eq 0) { continue }
+            & icacls.exe $fd /grant '*S-1-5-32-545:(OI)(CI)(RX)' /C /Q 2>&1 | Out-Null
+            Add-CpxSafe ($LASTEXITCODE -eq 0) "normal users could not read $fd"
+        }
+    } catch { Warn "VM safety step 7 (folder rights) error: $($_.Exception.Message)" }
+
+    # 8. Room left on the system drive
+    try {
+        $freeNow = [math]::Round((New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB, 1)
+        if ($freeNow -lt 1) { Add-CpxTodo "Only $freeNow GB free on drive C. Empty the recycle bin and run Disk Cleanup before you install anything, a full disk can stop Windows from starting." }
+    } catch {}
+
+    $fixedN = @($script:CpxSafeFixed).Count; $badN = @($script:CpxSafeBad).Count
+    $rep = @("VM safety check $(Get-Date -Format 's')", "Repaired: $fixedN   Still broken: $badN", '') + @($script:CpxSafeFixed | ForEach-Object { "[repaired] $_" }) + @($script:CpxSafeBad | ForEach-Object { "[STILL BROKEN] $_" })
+    if ($fixedN + $badN -eq 0) { $rep += 'Nothing that Windows needs to start, log in or go online was broken.' }
+    try { Set-Content -LiteralPath (Join-Path $script:CpxNotes 'VM-Safety.txt') -Value $rep -Encoding UTF8 -ErrorAction Stop } catch {}
+    if ($badN -gt 0) {
+        if (Get-Command Update-CpxChecklist -ErrorAction SilentlyContinue) { Update-CpxChecklist }
+        else { try { Add-Content -LiteralPath $script:CpxChecklist -Value @($script:CpxSafeBad | ForEach-Object { "[ ] VM SAFETY, fix this before you restart: $_" }) -Encoding UTF8 -ErrorAction Stop } catch {} }
+    }
+    Check-Health "VM safety check: Windows can start, log in and go online ($fixedN repaired)" ($badN -eq 0)
+    try { [CpConsole]::End() } catch {}
 }
 
 function Invoke-CpxHealth {
@@ -6715,6 +7072,7 @@ if (Confirm-Prompt "Apply Firefox policies, repair Defender/Update policies, upd
         else { Warn 'Defender signature update still running after 120 seconds; continuing' }
         Remove-Job $sigJob -Force -ErrorAction SilentlyContinue
         try {
+            if ($script:CpLowMemory) { throw 'left out because this VM has little memory, run it when the updates are done' }
             Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', 'Start-MpScan -ScanType QuickScan') -WindowStyle Hidden | Out-Null
             Info 'Started a detached Defender quick scan (forensics answers were already saved at the gate)'
         } catch { Warn "Could not start the Defender scan: $($_.Exception.Message)" }
@@ -7215,6 +7573,7 @@ foreach ($sn in $script:CpSvcBefore) {
 }
 
 if (Get-Command Invoke-CpxHealth -ErrorAction SilentlyContinue) { Invoke-CpxHealth }
+if (Get-Command Invoke-CpxSafetyCheck -ErrorAction SilentlyContinue) { Invoke-CpxSafetyCheck }
 Write-Host "Health Check Summary: $pCount PASS | $fCount FAIL | $sCount SKIP" -ForegroundColor Green
 if ($script:FailList.Count -gt 0) {
     Write-Host "`nFAILED CHECKS - fix these by hand, or rerun the matching section, before the round ends:" -ForegroundColor Red

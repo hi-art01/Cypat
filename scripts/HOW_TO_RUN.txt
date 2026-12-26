@@ -74,6 +74,8 @@ computer. They make big system changes.
      they fix or switch off what looks wrong instead of only telling you.
      There is no undo switch. If something the README needs breaks and
      Step 7 does not help, go back to the snapshot.
+     Check that a few GB are free on the disk. With too little room the
+     scripts leave the big updates out, so the disk cannot fill up.
   5. For a preview with no hardening, use the file for your image and
      replace these example names and services with your README values.
      Run the command from the folder containing the script.
@@ -255,6 +257,14 @@ computer. They make big system changes.
  STEP 7 - AFTER IT FINISHES
 ------------------------------------------------------------------------------
 
+  0. Look at the last lines of the final check. "VM safety check" tells you
+     whether the VM can still start, log in and go online. The script tests
+     this after its last change and repairs what is broken.
+       Windows: C:\CP-Notes\VM-Safety.txt
+       Linux:   /var/log/cp-ext/safety.txt
+     Lines with FAIL, CHECK or STILL BROKEN: fix them BEFORE you restart or
+     close the last terminal, or go back to the snapshot.
+     Do not restart while updates run in the background (point 3).
   1. Read the manual checklist. It lists what the script found but did not
      fix by itself - do those by hand.
        Windows: C:\CP-Notes\CP-Manual-Checklist.txt
@@ -282,6 +292,7 @@ computer. They make big system changes.
        Linux:   sudo tail /var/log/cp-apt-upgrade.log
                 CP_UPGRADE_DONE means success. For CP_UPGRADE_FAILED,
                 review the error and finish the updates manually.
+                Restarting before that can leave Linux unable to start.
        Windows: C:\CP-Notes\app-updates.log
                 After CP_APP_UPDATES_STARTED, wait for CP_APP_UPDATES_DONE
                 or CP_APP_UPDATES_REVIEW. Review means at least one command
@@ -309,6 +320,8 @@ computer. They make big system changes.
     Windows: C:\CP-Notes\rollback-<date>  and  C:\CP-Notes\ext-backup-<date>
     Linux:   /var/backups/cp-ext-<date>
              (Debian: /var/backups/cp-rollback-<date>)
+             The folder boot-safe in it has the login and start-up files
+             from before the first change.
 
   Files that were MOVED away, not deleted (web shells, phpinfo pages and
   database dumps in web folders, files that hold passwords, backdoor
@@ -411,6 +424,30 @@ computer. They make big system changes.
   Linux: "Another package job is running ... waiting for it to finish"
     Automatic updates are running. Just wait - the script continues by
     itself.
+
+  You want to stop the script half way
+    Linux: press Ctrl+C once. The script then checks that the VM can still
+    start and log in, and stops. On Windows let it finish if you can; when
+    you close the window early, run the script again before you restart.
+
+  The VM does not start or shows a black screen after a restart
+    Go back to the snapshot. Without a snapshot:
+      Linux:   hold Shift (or press Esc) while it starts, choose "Advanced
+               options" > "recovery mode" > "root". Type
+                   mount -o remount,rw /
+                   ls /var/backups
+               and copy the files back from cp-ext-<date>/boot-safe.
+      Windows: let it fail to start three times, then choose Troubleshoot >
+               Advanced options > Command Prompt. This puts the start-up
+               settings from before the run back (type  dir D:\CP-Notes
+               first: the drive can have another letter there):
+                   cd /d D:\CP-Notes\rollback-<date>
+                   copy /y SYSTEM.hiv D:\Windows\System32\config\SYSTEM
+               Restart, then run the script again with -KeepPasswords.
+
+  The VM is very slow after the run
+    Updates and a virus scan are still working in the background. Wait until
+    the logs in Step 7 say they are done.
 
   You cannot find a password the script set
     Check Step 7 and the log. A failed save prevents the generated

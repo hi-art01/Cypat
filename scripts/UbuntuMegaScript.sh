@@ -865,6 +865,113 @@ is_kept_family() {
   return 1
 }
 
+# ---- PACKAGE GUARD ----
+# No package change may take the desktop, the login screen, the network, the boot files or the
+# VM tools with it. Every apt-get call of this script goes through the check below.
+CP_PROTECTED_PKG_RE='^(ssh$|openssh-|ufw|sudo|apparmor|auditd|libpam|network-manager|networkmanager|wpasupplicant|netplan|ifupdown|isc-dhcp-client|dhcpcd|iproute2|ubuntu-desktop|ubuntu-minimal|ubuntu-standard|ubuntu-server|kubuntu-|xubuntu-|lubuntu-|ubuntu-mate-|ubuntu-session|budgie-|unity|linuxmint|mint|cinnamon|nemo|muffin|cjs|mate-|marco|caja|task-|debian-|linux-image|linux-headers|linux-modules|linux-generic|linux-base|linux-firmware|systemd|udev|dbus|grub|shim|initramfs|init$|init-system|sysvinit|lightdm|slick-greeter|unity-greeter|arctica|gdm3|sddm|lxdm|xorg($|-)|xserver-xorg|xinit|x11-|xwayland|mutter|gnome$|gnome-(core|shell|session|settings-daemon|control-center|terminal|keyring|desktop)|nautilus|kde-|kwin|plasma-|xfce4|xfdesktop|xfwm4|thunar$|lxde|lxqt|lxsession|openbox|libgtk|libglib2|libgl1|mesa-|polkit|policykit|accountsservice|udisks2|upower|pipewire$|pulseaudio$|wireplumber$|gvfs$|open-vm-tools|virtualbox-guest|qemu-guest|hyperv-|spice-vdagent|parallels|prl-|xe-guest|walinuxagent|cloud-init|python3$|python3-minimal|python3-apt|perl-base|libc6|libc-bin|apt$|apt-utils|dpkg$|debconf|coreutils|bash$|dash$|login$|passwd$|util-linux|mount$|e2fsprogs|lvm2|cryptsetup|mdadm|btrfs-progs|xfsprogs|dosfstools|kmod$|procps$|cron$|rsyslog$|ca-certificates$|ccs|cyberpatriot|firefox|snapd)'
+CP_VITAL_PKG_RE='^(sudo|apt$|dpkg$|bash$|dash$|coreutils|login$|passwd$|mount$|util-linux|libc6|libc-bin|libpam|systemd($|-sysv|-resolved)|udev|dbus|init$|initramfs|grub|shim|linux-image|linux-modules|linux-generic|network-manager$|wpasupplicant|netplan|ifupdown|iproute2|xserver-xorg($|-core)|xorg$|x11-common|lightdm$|gdm3$|sddm$|cinnamon($|-session|-common)|gnome-(shell|session)|mate-(session|desktop$)|xfce4-session|plasma-(desktop|workspace)|polkit|policykit|accountsservice|e2fsprogs|lvm2|cryptsetup|mdadm|kmod$|open-vm-tools|virtualbox-guest|qemu-guest|hyperv-|spice-vdagent|parallels|walinuxagent|ccs|cyberpatriot)'
+
+cp_pkg_protected() { local p="${1%%:*}"; [[ "${p,,}" =~ $CP_PROTECTED_PKG_RE ]]; }
+
+cp_pkg_wanted() { # named by the README
+  local p="${1,,}" w
+  for w in ${KEPT_FAMILIES:-} ${KEEP_SERVICES:-} ${REQUIRED_SOFTWARE:-}; do
+    # shellcheck disable=SC2053
+    [[ "$p" == ${w,,} ]] && return 0
+  done
+  return 1
+}
+
+# An empty bundle package (mint-meta-core, ubuntu-standard, gnome-games, task-...): it only lists other packages.
+cp_pkg_is_meta() {
+  local f sec
+  sec=$(dpkg-query -W -f='${Section}\n' "$1" 2>/dev/null | head -n 1)
+  case "$sec" in
+    metapackages|*/metapackages|tasks|*/tasks) ;;
+    *) case "$1" in ssh|task-*|mint-meta-*|ubuntu-desktop*|ubuntu-minimal|ubuntu-standard|ubuntu-server*|ubuntu-mate-desktop|ubuntu-mate-core|kubuntu-desktop|xubuntu-desktop*|xubuntu-core|lubuntu-desktop) ;; *) return 1 ;; esac ;;
+  esac
+  while IFS= read -r f <&9; do
+    case "$f" in /usr/share/doc/*|/usr/share/bug/*|/usr/share/lintian/*|/usr/share/metainfo/*) continue ;; esac
+    { [ -f "$f" ] || { [ -L "$f" ] && [ ! -d "$f" ]; }; } && return 1
+  done 9< <(dpkg-query -L "$1" 2>/dev/null)
+  return 0
+}
+
+# Prints the package that makes removing $1 unsafe (status 1 and no output when it can go).
+cp_purge_blocker() {
+  local p="$1" d n
+  for d in $(apt-get -s purge "$p" 2>/dev/null | awk '/^(Remv|Purg) / {print $2}'); do
+    n="${d%%:*}"
+    [ "$n" = "$p" ] && continue
+    if cp_pkg_wanted "$n" || { cp_pkg_protected "$n" && ! cp_pkg_is_meta "$n"; }; then printf '%s\n' "$n"; return 0; fi
+  done
+  return 1
+}
+
+# Before a bundle package goes, everything it brought in is marked as wanted, so no later clean-up removes it.
+cp_meta_release() {
+  local m names have
+  for m in "$@"; do
+    names="${names:-} $(dpkg-query -W -f='${Depends}, ${Recommends}\n' "$m" 2>/dev/null | tr ',|' '\n\n' | sed -E 's/[(].*$//; s/:[a-z0-9]+//; s/[[:space:]]//g' | sort -u | tr '\n' ' ')"
+  done
+  # shellcheck disable=SC2086
+  have=$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' $names 2>/dev/null | awk '$2 ~ /^ii/ {print $1}' | sort -u | tr '\n' ' ')
+  # shellcheck disable=SC2086
+  [ -z "$have" ] || apt-mark manual $have >/dev/null 2>&1
+  return 0
+}
+
+cp_apt_guard() {
+  local verb="$1" out d n a metas="" targets=" " free need=307200
+  shift
+  for a in "$@"; do case "$a" in -*|*::*|"$verb") ;; *) targets="$targets${a%%:*} " ;; esac; done
+  case "$verb" in
+    install|upgrade|dist-upgrade|full-upgrade)
+      free=$(df -Pk /var 2>/dev/null | awk 'NR == 2 {print $4}')
+      [ "$verb" = install ] || need=1048576
+      if [[ "$free" =~ ^[0-9]+$ ]] && [ "$free" -lt "$need" ]; then
+        warn "Skipped 'apt-get $verb': only $((free / 1024)) MB free - a full disk can stop the VM from starting"
+        return 1
+      fi ;;
+  esac
+  out=$(command apt-get -s "$@" 2>/dev/null) || return 0
+  for d in $(printf '%s\n' "$out" | awk '/^(Remv|Purg) / {print $2}'); do
+    n="${d%%:*}"
+    case "$targets" in
+      *" $n "*)
+        [[ "$n" =~ $CP_VITAL_PKG_RE ]] || continue
+        warn "Skipped 'apt-get $verb $n': the VM needs this package to start, log in or go online"
+        return 1 ;;
+    esac
+    if cp_pkg_wanted "$n"; then warn "Skipped 'apt-get $verb$targets': it would also remove $n, which the README needs"; return 1; fi
+    cp_pkg_protected "$n" || continue
+    if cp_pkg_is_meta "$n"; then metas="$metas $n"; continue; fi
+    warn "Skipped 'apt-get $verb$targets': it would also remove $n"
+    return 1
+  done
+  # shellcheck disable=SC2086
+  [ -z "$metas" ] || cp_meta_release $metas
+  return 0
+}
+
+apt-get() {
+  local a verb="" sim="no"
+  for a in "$@"; do
+    case "$a" in
+      -s|--simulate|--just-print|--dry-run|--no-act|--recon) sim="yes" ;;
+      -*|*::*) ;;
+      *) [ -n "$verb" ] || verb="$a" ;;
+    esac
+  done
+  if [ "$sim" = "no" ]; then
+    case "$verb" in
+      install|upgrade|dist-upgrade|full-upgrade|purge|remove|autoremove|autopurge) cp_apt_guard "$verb" "$@" || return 1 ;;
+    esac
+  fi
+  command apt-get "$@"
+}
+# ---- END PACKAGE GUARD ----
+
 # Format-aware set_kv using two-pass AWK
 set_kv() {
   local key="$1" val="$2" file="$3" sep="${4:-=}"
@@ -1429,6 +1536,22 @@ fi
 # ---------------------------------------------------------------------
 if [ "$SELF_TEST" != "yes" ]; then
   [ "$EUID" -eq 0 ] || { echo "Error: Must be run with sudo/root permissions."; exit 1; }
+  # Started from a root window ("sudo -i", "su -")? Find the person behind it, so the account in use is
+  # never locked, demoted or given a new password.
+  if [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER:-}" = root ]; then
+    _cpu=$(cat /proc/self/loginuid 2>/dev/null)
+    case "$_cpu" in ''|*[!0-9]*|4294967295|0) _cpu="${PKEXEC_UID:-}" ;; esac
+    if [ -z "$_cpu" ] && command -v loginctl >/dev/null 2>&1; then
+      # only when exactly one person is signed in
+      _cpu=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$2 >= 1000 && $2 < 65534 {print $2}' | sort -u)
+    fi
+    case "$_cpu" in ''|*[!0-9]*) _cpu=0 ;; esac
+    if [ "$_cpu" -ge 1000 ] && [ "$_cpu" -lt 65534 ]; then
+      _cpn=$(getent passwd "$_cpu" 2>/dev/null | cut -d: -f1)
+      if [ -n "$_cpn" ]; then export SUDO_USER="$_cpn"; echo "You are signed in as $_cpn - that account will be left usable."; fi
+    fi
+    unset _cpu _cpn
+  fi
 fi
 if [ "$SELF_TEST" = "yes" ]; then
   LOG=/dev/null
@@ -2285,17 +2408,9 @@ if [ "$SELF_TEST" = "yes" ]; then
         if is_kept_pkg "$inst_p"; then
           echo "   [SKIP KEPT] $inst_p matches kept family/services"
         else
-          sim_out=$(apt-get -s purge "$inst_p" 2>/dev/null)
-          removed_deps=$(echo "$sim_out" | grep -E "^(Remv|Purg) " | awk '{print $2}')
-          blocked="no"
-          for dep in $removed_deps; do
-            if is_kept_pkg "$dep" || [[ "$dep" =~ ^(ssh|openssh|ufw|sudo|apparmor|auditd|libpam-|network-manager|ubuntu-desktop|ubuntu-minimal|linuxmint|mint-meta-|cinnamon|lightdm|gdm3|systemd|open-vm-tools|virtualbox-guest|qemu-guest|hyperv-|spice-vdagent|linux-image|linux-headers|linux-modules) ]]; then
-              echo "   [SKIP GUARD] $inst_p (Purge would remove protected dependency $dep)"
-              blocked="yes"
-              break
-            fi
-          done
-          if [ "$blocked" = "no" ]; then
+          if dep=$(cp_purge_blocker "$inst_p"); then
+            echo "   [SKIP GUARD] $inst_p (Purge would remove protected dependency $dep)"
+          else
             echo "   [WILL PURGE] $inst_p"
           fi
         fi
@@ -2930,19 +3045,11 @@ sec_remove() {
     }
 
     purge_one() {
-      local inst_p="$1" sim_out removed_deps dep blocked="no"
+      local inst_p="$1" dep
       [ -n "$inst_p" ] || return 0
       if is_kept_family "$inst_p"; then log "Kept required package: $inst_p"; return 0; fi
       if ! dpkg-query -W -f='${db:Status-Abbrev}' "$inst_p" 2>/dev/null | grep -q '^ii'; then return 0; fi
-      sim_out=$(apt-get -s purge "$inst_p" 2>/dev/null || true)
-      removed_deps=$(echo "$sim_out" | awk '/^(Remv|Purg) / {print $2}')
-      for dep in $removed_deps; do
-        if is_kept_family "$dep" || [[ "$dep" =~ ^(ssh|openssh|ufw|sudo|apparmor|auditd|libpam-|network-manager|ubuntu-desktop|ubuntu-minimal|linuxmint|mint-meta-|cinnamon|lightdm|gdm3|systemd|open-vm-tools|virtualbox-guest|qemu-guest|hyperv-|spice-vdagent|linux-image|linux-headers|linux-modules) ]]; then
-          warn "Skipping purge of $inst_p; simulation would remove protected package $dep"
-          blocked="yes"; break
-        fi
-      done
-      [ "$blocked" = "yes" ] && return 0
+      if dep=$(cp_purge_blocker "$inst_p"); then warn "Skipping purge of $inst_p; simulation would remove protected package $dep"; return 0; fi
       if inlist "$inst_p" "$EXTRA_PROHIBITED" || is_prohibited_pkg "$inst_p"; then
         $APT purge "$inst_p" >/dev/null 2>&1 && log "Purged prohibited package: $inst_p"
       else
@@ -3256,7 +3363,7 @@ sec_scanner() {
     fi
     if command -v rkhunter >/dev/null 2>&1; then
       log "Running rkhunter scan (timeout 600s)..."
-      timeout 600 rkhunter --check --sk --nocolors >> "$LOG" 2>&1 || true
+      timeout 600 nice -n 15 rkhunter --check --sk --nocolors >> "$LOG" 2>&1 || true
       log "rkhunter scan finished"
     else
       warn "rkhunter not installed; skipping scan"
@@ -3270,7 +3377,7 @@ sec_scanner() {
     fi
     if command -v chkrootkit >/dev/null 2>&1; then
       log "Running chkrootkit scan (timeout 600s)..."
-      timeout 600 chkrootkit >> "$LOG" 2>&1 || true
+      timeout 600 nice -n 15 chkrootkit >> "$LOG" 2>&1 || true
       log "chkrootkit scan finished"
     else
       warn "chkrootkit not installed; skipping scan"
@@ -3282,9 +3389,11 @@ sec_scanner() {
         $APT install clamav >/dev/null 2>&1
       fi
     fi
-    if command -v clamscan >/dev/null 2>&1; then
+    if [ "$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)" -lt 1600 ] 2>/dev/null; then
+      warn "clamscan skipped: it needs about 1.5 GB of free memory and would freeze this VM"
+    elif command -v clamscan >/dev/null 2>&1; then
       log "Running clamscan on /home /tmp /var/tmp (timeout 600s)..."
-      timeout 600 clamscan -ri /home /tmp /var/tmp >> "$LOG" 2>&1 || true
+      timeout 600 nice -n 15 clamscan -ri /home /tmp /var/tmp >> "$LOG" 2>&1 || true
       log "clamscan scan finished"
     else
       warn "clamscan not installed; skipping scan"
@@ -4957,7 +5066,7 @@ CPX_NEVER_SUID="aria2c arp as ash awk base32 base64 basenc bash bc busybox bzip2
 # Programs that are normally SUID/SGID on Debian-family desktops and servers.
 CPX_LEGIT_SUID="sudo sudoedit su passwd chsh chfn gpasswd newgrp mount umount pkexec ping ping4 ping6 fusermount fusermount3 ntfs-3g unix_chkpwd ssh-agent crontab expiry chage at Xorg.wrap Xorg dbus-daemon-launch-helper polkit-agent-helper-1 ssh-keysign chrome-sandbox snap-confine pppd mount.nfs mount.nfs4 umount.nfs umount.nfs4 mount.cifs mount.smb3 mount.ecryptfs_private exim4 sendmail postdrop postqueue lockdev utempter wall write write.ul bsd-write dotlockfile mlocate plocate locate vmware-user-suid-wrapper mount.vboxsf ksu staprun traceroute6.iputils arping clockdiff pam_extrausers_chkpwd pam_timestamp_check firejail bwrap newuidmap newgidmap lppasswd mail-lock mail-unlock mail-touchlock procmail lockfile pt_chown dmcrypt-get-device camel-lock-helper-1.2 Xvfb uuidd spice-client-glib-usb-acl-helper gnome-pty-helper userhelper usernetctl suexec suexec-custom suexec-pristine qemu-bridge-helper fping fping6 nvidia-modprobe gst-ptp-helper screen"
 
-CPX_PROTECTED_PKG_RE='^(ssh|openssh-|ufw|sudo|apparmor|auditd|libpam|network-manager|ubuntu-desktop|ubuntu-minimal|ubuntu-standard|ubuntu-server|kubuntu-|xubuntu-|lubuntu-|ubuntu-mate-|linuxmint|mint|cinnamon|mate-desktop|task-|debian-|linux-image|linux-headers|linux-modules|linux-generic|systemd|udev|dbus|grub|shim|initramfs|lightdm|gdm3|sddm|xorg|xserver-xorg|open-vm-tools|virtualbox-guest|qemu-guest|hyperv-|spice-vdagent|cloud-init|python3$|python3-minimal|libc6|apt$|dpkg$|coreutils|bash$|login$|passwd$|util-linux|mount$|ccs|cyberpatriot|gnome-shell|gnome-session|nautilus|plasma-desktop|xfce4-session|firefox|snapd)'
+CPX_PROTECTED_PKG_RE="$CP_PROTECTED_PKG_RE"
 
 CPX_EXTRA_PROHIBITED="pyrdp bettercap driftnet yersinia hping3 netdiscover arp-scan nbtscan unicornscan amap ike-scan onesixtyone sslscan wfuzz ffuf dirbuster skipfish whatweb wapiti commix sqlninja weevely exploitdb armitage routersploit wifiphisher fern-wifi-cracker airgeddon asleap cowpatty pixiewps mdk3 mdk4 bully chntpw samdump2 creddump7 ncrack thc-ipv6 pdfcrack rarcrack sipcrack crack crack-common termshark ngrep dnsenum dnsrecon fierce theharvester recon-ng \
 gnome-games kpat kmines ksudoku pingus supertuxkart extremetuxracer frozen-bubble lbreakout2 openarena xonotic warzone2100 hedgewars armagetronad chromium-bsu gnome-chess quadrapassel five-or-more four-in-a-row gnome-klotski gnome-nibbles gnome-robots gnome-tetravex gnome-taquin hitori iagno lightsoff swell-foop tali gnome-2048 atomix pysolfc xboard crawl nethack-console angband moria freedoom prboom-plus scummvm dosbox mednafen mame fceux openttd simutrans lincity-ng megaglest teeworlds alien-arena redeclipse sauerbraten \
@@ -6380,7 +6489,7 @@ ext_scan_script_dir() {
         fi
         ext_neutralize_script "$f" "$area" || ext_todo "$area" "Backdoor-like content in $f - review it"
       elif [ "$d" != /etc/profile.d ] && [ "$d" != /etc/acpi ] && ! ext_pkg_owned "$f"; then
-        case "${n,,}" in *vbox*|*vmware*|*open-vm*|*parallels*|ccs*|cyberpatriot*|*cp-*|99-cp*) continue ;; esac
+        case "${n,,}" in *vbox*|*vmware*|*open-vm*|*parallels*|prl*|xe-*|*xen*|*qemu*|*spice*|*hyperv*|hv-*|*waagent*|ccs*|cyberpatriot*|*cp-*|99-cp*) continue ;; esac
         if ext_may_destroy && ! ext_tool_required "$n"; then
           if [ "$d" = /etc/init.d ]; then
             systemctl disable --now "$n" >/dev/null 2>&1
@@ -7150,6 +7259,19 @@ ext_kill_proc() {
   cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
   low="${cmd,,} ${exe,,}"
   case "$low" in *cyberpatriot*|*/ccs/*|*ccsclient*) return 1 ;; esac
+  # never the desktop, the login screen, the network, the VM tools, a kernel thread or this script's own terminal
+  [ "$pid" -gt 1 ] 2>/dev/null && [ -n "$low" ] && [ "$low" != " " ] || return 1
+  a=$$; n=0
+  while [ -n "$a" ] && [ "$a" -gt 1 ] 2>/dev/null && [ "$n" -lt 30 ]; do
+    [ "$a" = "$pid" ] && return 1
+    read -r a _ <<< "$(ext_proc_stat "$a")"
+    n=$((n + 1))
+  done
+  pcomm=$(cat "/proc/$pid/comm" 2>/dev/null)
+  case "$pcomm" in
+    Xorg|Xwayland|gnome-*|cinnamon*|mate-*|marco|muffin|mutter*|xfce4-*|xfwm4|kwin*|plasma*|ksmserver|startplasma*|lxsession|lxqt-*|openbox|lightdm*|slick-greeter|gdm*|sddm*|systemd*|"(sd-pam)"|dbus-daemon|dbus-broker*|NetworkManager|nm-*|wpa_supplicant|dhclient|dhcpcd|polkitd|accounts-daemon|udisksd|upowerd|pipewire*|wireplumber|pulseaudio|agetty|login|cron|rsyslogd|auditd|containerd*|VBox*|vmtoolsd|vmware-*|prl*|qemu-ga|spice-vdagent*|hv_*|waagent|xe-daemon)
+      if [ -n "$exe" ] && ext_pkg_owned "${exe% (deleted)}"; then ext_todo "processes" "Not killing pid $pid ($pcomm, $why): the VM needs this program"; return 1; fi ;;
+  esac
   kill -9 "$pid" 2>/dev/null || return 1
   ext_change "processes" "pid $pid" "killed" "$why: ${cmd:0:160}"
   exe="${exe% (deleted)}"
@@ -8138,7 +8260,7 @@ print(json.dumps(d,indent=2))' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
   [ "${#edited[@]}" -gt 0 ] || return 0
   for f in "${edited[@]}"; do ext_change "docker" "$f" "unencrypted API port closed" "tcp port 2375 gives root to everyone who reaches it"; done
   systemctl daemon-reload >/dev/null 2>&1
-  systemctl is-active --quiet docker 2>/dev/null && ext_restart_or_restore docker "${edited[@]}"
+  systemctl is-active --quiet docker 2>/dev/null && ext7_docker_restart old "${edited[@]}"
   return 0
 }
 
@@ -8609,18 +8731,14 @@ ext_ufw() {
 # EXT 14: prohibited software (packages, snaps, unpackaged tools)
 # ---------------------------------------------------------------------
 ext_purge_pkg() {
-  local p="$1" d sim
+  local p="$1" d
   is_kept_family "$p" && return 1
   ext_word_in "$p" "${REQUIRED_SOFTWARE:-} ${KEEP_SERVICES:-}" && return 1
   [[ "$p" =~ $CPX_PROTECTED_PKG_RE ]] && return 1
-  sim=$(apt-get -s purge "$p" 2>/dev/null | awk '/^(Remv|Purg) / {print $2}')
-  for d in $sim; do
-    [ "$d" = "$p" ] && continue
-    if [[ "$d" =~ $CPX_PROTECTED_PKG_RE ]] || is_kept_family "$d"; then
-      ext_todo "packages" "Not purging $p automatically: apt would also remove $d"
-      return 1
-    fi
-  done
+  if d=$(cp_purge_blocker "$p"); then
+    ext_todo "packages" "Not purging $p automatically: apt would also remove $d"
+    return 1
+  fi
   if DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold purge "$p" >/dev/null 2>&1; then
     ext_change "packages" "$p" "purged" "hacking tool / game / P2P / insecure service"
     return 0
@@ -9282,6 +9400,7 @@ sec_ext_early() {
   echo -e "\n${Y}=== Extension Pack: clearing immutable flags on security files ===${N}"
   ext_init
   ext_clear_attrs
+  ext7_preflight
   ext_apt_ready
   return 0
 }
@@ -10032,33 +10151,66 @@ ext_space_ok() {
 }
 
 ext_start_background_upgrade() {
-  local cmd opts="-o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+  local job="$CPX_DIR/background-upgrade.sh" free inhibit=""
   [ "$CPX_BG_UPGRADE" = "yes" ] || return 0
   [ "${SELF_TEST:-no}" = "yes" ] && return 0
   command -v apt-get >/dev/null 2>&1 || return 0
-  cmd="export DEBIAN_FRONTEND=noninteractive; apt-get $opts upgrade -y"
-  # --with-new-pkgs lets held-back security updates (new kernels, new library dependencies) install,
-  # but only when the disk has room for them.
-  if [ "$CPX_BG_UPGRADE_FULL" != "yes" ] && ext_space_ok; then
-    cmd="$cmd --with-new-pkgs"
+  free=$(df -Pk /var 2>/dev/null | awk 'NR == 2 {print $4}')
+  if [[ "$free" =~ ^[0-9]+$ ]] && [ "$free" -lt 1048576 ]; then
+    ext_todo "apt" "Remaining package updates skipped: only $((free / 1024)) MB free (they need about 1 GB). Free some space, then run: sudo apt-get upgrade"
+    CPX_BG_UPGRADE=no
+    return 0
   fi
-  [ "$CPX_BG_UPGRADE_FULL" = "yes" ] && cmd="$cmd && apt-get $opts dist-upgrade -y"
-  cmd="if $cmd; then echo CP_UPGRADE_DONE; else echo CP_UPGRADE_FAILED; exit 1; fi"
   echo "=== background package upgrade started $(date '+%F %T' 2>/dev/null) ===" > "$CPX_BG_LOG" || {
     ext_fail "apt" "Cannot write $CPX_BG_LOG. Background upgrade skipped."
     CPX_BG_UPGRADE=no
     return 1
   }
+  # --with-new-pkgs lets held-back security updates (new kernels, new library dependencies) install,
+  # but only when the disk has room for them.
+  {
+    echo '#!/bin/bash'
+    echo 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 APT_LISTCHANGES_FRONTEND=none'
+    printf 'FULL=%q; NEWPKGS=%q; KEEP=%q\n' "$CPX_BG_UPGRADE_FULL" "$(ext_space_ok && echo --with-new-pkgs)" "^Remv ${CP_PROTECTED_PKG_RE#^}"
+    cat <<'CPXUPGRADE'
+o="-o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+rc=0
+apt-get $o upgrade -y $NEWPKGS || rc=1
+if [ "$FULL" = yes ] && [ "$rc" = 0 ]; then
+  bad=$(apt-get -s dist-upgrade 2>/dev/null | grep -E "$KEEP" | head -n 5)
+  if [ -n "$bad" ]; then echo "Full upgrade skipped, it would remove: $bad"
+  else apt-get $o dist-upgrade -y || rc=1; fi
+fi
+dpkg --force-confdef --force-confold --configure -a || rc=1
+# every kernel needs its start-up image, otherwise the VM cannot start
+if command -v update-initramfs >/dev/null 2>&1; then
+  for k in /boot/vmlinuz-*; do
+    v=${k#/boot/vmlinuz-}
+    [ -f "$k" ] && [ -d "/lib/modules/$v" ] && [ ! -s "/boot/initrd.img-$v" ] || continue
+    echo "Creating the missing start-up image of kernel $v"
+    update-initramfs -c -k "$v" || rc=1
+    command -v update-grub >/dev/null 2>&1 && update-grub
+  done
+fi
+if [ "$rc" = 0 ]; then echo CP_UPGRADE_DONE; else echo CP_UPGRADE_FAILED; exit 1; fi
+CPXUPGRADE
+  } > "$job" 2>/dev/null || { ext_fail "apt" "Cannot write $job. Background upgrade skipped."; CPX_BG_UPGRADE=no; return 1; }
+  chmod 700 "$job"
+  # The VM asks before it shuts down or sleeps while packages are being replaced.
+  if command -v systemd-inhibit >/dev/null 2>&1 && timeout 10 systemd-inhibit --what=shutdown:sleep --mode=block true >/dev/null 2>&1; then
+    inhibit="systemd-inhibit --what=shutdown:sleep --mode=block --who=CyberPatriot-script --why=Installing-updates"
+  fi
+  # shellcheck disable=SC2086
   if command -v systemd-run >/dev/null 2>&1 && \
-     systemd-run --unit="cp-apt-upgrade-$$" --description="CyberPatriot background package upgrade" \
-       /bin/bash -c "($cmd) >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1; then
+     systemd-run --unit="cp-apt-upgrade-$$" --description="CyberPatriot background package upgrade" --property=Nice=10 \
+       $inhibit /bin/bash -c "/bin/bash '$job' >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1; then
     :
   else
-    nohup setsid /bin/bash -c "($cmd) >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1 < /dev/null &
+    nohup setsid nice -n 10 $inhibit /bin/bash -c "/bin/bash '$job' >> $CPX_BG_LOG 2>&1" >/dev/null 2>&1 < /dev/null &
   fi
   ext_change "apt" "full package upgrade" "started in the background" "log: $CPX_BG_LOG"
   echo -e "\n${Y}[EXT] The remaining package upgrades are installing in the BACKGROUND.${N}"
-  echo -e "${Y}      Wait for CP_UPGRADE_DONE before rebooting. If CP_UPGRADE_FAILED appears, review the log.${N}"
+  echo -e "${Y}      Do NOT restart or switch off the VM until the log says CP_UPGRADE_DONE. If it says CP_UPGRADE_FAILED, read the log.${N}"
   echo -e "${Y}      tail -f $CPX_BG_LOG${N}"
   return 0
 }
@@ -12680,6 +12832,956 @@ sec_ext6_health() {
   log "[CPX6] verification: $((CPX_HC_PASS - p)) passed, $((CPX_HC_FAIL - q)) failed"
   return 0
 }
+
+# =====================================================================
+# EXTENSION PACK V7 (CPX7): VM safety net + more servers, web apps and persistence tricks
+# =====================================================================
+CPX7_REPORT="$CPX_DIR/safety.txt"
+CPX7_OK=0; CPX7_FIXED=0; CPX7_BAD=0
+CPX7_READY="no"; CPX7_RAN="no"; CPX7_SUDO_OK="no"; CPX7_VISUDO_OK="no"; CPX7_LOGIN_OK="no"; CPX7_ROUTE="no"; CPX7_DNS="no"
+CPX7_FSTAB_OK="no"; CPX7_TARGET=""; CPX7_KERNELS=0; CPX7_NEED=" "; CPX7_STOPPING="no"
+CPX7_SAFE_PATHS="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/pam.d /etc/security /etc/login.defs /etc/nsswitch.conf
+  /etc/fstab /etc/crypttab /etc/default/grub /etc/default/grub.d /boot/grub/grub.cfg /etc/modprobe.d /etc/modules /etc/ld.so.conf /etc/ld.so.conf.d /etc/ld.so.cache
+  /etc/profile /etc/bash.bashrc /etc/environment /etc/hosts /etc/hostname /etc/resolv.conf /etc/netplan /etc/network/interfaces /etc/NetworkManager /etc/systemd/network
+  /etc/lightdm /etc/gdm3 /etc/sddm.conf /etc/sddm.conf.d /etc/X11/default-display-manager /etc/dbus-1 /etc/polkit-1"
+CPX7_UNITS="systemd-logind.service dbus.service dbus-broker.service polkit.service systemd-udevd.service systemd-journald.service accounts-daemon.service udisks2.service
+  lightdm.service gdm3.service gdm.service sddm.service NetworkManager.service systemd-networkd.service networking.service systemd-resolved.service wpa_supplicant.service
+  open-vm-tools.service vmtoolsd.service vboxadd.service vboxadd-service.service virtualbox-guest-utils.service vboxservice.service qemu-guest-agent.service
+  spice-vdagentd.service spice-vdagentd.socket hv-kvp-daemon.service walinuxagent.service prltoolsd.service xe-daemon.service"
+CPX7_SUID="/usr/bin/sudo /usr/bin/su /bin/su /usr/bin/passwd /usr/sbin/unix_chkpwd /sbin/unix_chkpwd /usr/lib/dbus-1.0/dbus-daemon-launch-helper
+  /usr/lib/policykit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1 /usr/lib/polkit-1/polkit-agent-helper-1 /usr/lib/xorg/Xorg.wrap"
+
+# --- CPX7-0: before the first change ---------------------------------------------------------------------------
+ext7_ok()  { CPX7_OK=$((CPX7_OK + 1)); printf 'OK\t%s\n' "$1" >> "$CPX7_REPORT" 2>/dev/null; return 0; }
+ext7_fix() { CPX7_FIXED=$((CPX7_FIXED + 1)); printf 'REPAIRED\t%s\n' "$1" >> "$CPX7_REPORT" 2>/dev/null; ext_change "vm-safety" "$1" "repaired" "${2:-}"; return 0; }
+ext7_bad() { CPX7_BAD=$((CPX7_BAD + 1)); printf 'CHECK\t%s\n' "$1" >> "$CPX7_REPORT" 2>/dev/null; ext_todo "vm-safety" "$1"; return 0; }
+
+# Free kilobytes on the disk that holds $1; empty when unknown.
+ext7_free_k() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print $4}'; }
+
+ext7_has_route() { ip route show default 2>/dev/null | grep -q .; }
+ext7_dns_works() {
+  local h
+  for h in deb.debian.org archive.ubuntu.com packages.linuxmint.com; do timeout 4 getent ahosts "$h" >/dev/null 2>&1 && return 0; done
+  return 1
+}
+
+ext7_unit_states() {
+  local u
+  # shellcheck disable=SC2086
+  for u in $CPX7_UNITS $(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -Ei '^(ccs|cyberpatriot)' | tr '\n' ' '); do
+    ext_unit_exists "$u" || continue
+    printf '%s %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null | head -n 1)" "$(systemctl is-active "$u" 2>/dev/null | head -n 1)"
+  done
+}
+
+# Would a normal login of $1 be let in? (runs the account and session rules, needs no password)
+ext7_login_ok() {
+  [ -n "$1" ] || return 0
+  command -v su >/dev/null 2>&1 || return 0
+  timeout 15 su -s /bin/sh "$1" -c 'exit 0' >/dev/null 2>&1 < /dev/null
+}
+
+ext7_login_user() { if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then printf '%s\n' "$SUDO_USER"; else echo root; fi; }
+
+ext7_need_space() {
+  local k i
+  k=$(ext7_free_k /)
+  [ -n "$k" ] || return 0
+  if [ "$k" -lt 524288 ]; then
+    warn "Only $((k / 1024)) MB free on the system disk - clearing downloaded package files first"
+    command apt-get clean >/dev/null 2>&1
+    k=$(ext7_free_k /); k="${k:-0}"
+    if [ "$k" -lt 204800 ]; then
+      journalctl --vacuum-size=100M >/dev/null 2>&1
+      k=$(ext7_free_k /); k="${k:-0}"
+    fi
+  fi
+  i=$(df -Pi / 2>/dev/null | awk 'NR == 2 && $2 > 0 && $4 ~ /^[0-9]+$/ {print $4}')
+  if [ "$k" -lt 61440 ] || { [ -n "$i" ] && [ "$i" -lt 500 ]; }; then
+    err "The system disk is full ($((k / 1024)) MB free). Editing login and boot files now could leave the VM unable to start."
+    echo "Nothing was changed. Look for big files with:  sudo du -xh / | sort -h | tail -n 20" >&2
+    echo "Delete one you do not need, then run this script again." >&2
+    exit 1
+  fi
+  return 0
+}
+
+ext7_preflight() {
+  local p t="/etc/.cpx-write-test.$$" m s="$CPX_BACKUP_DIR/boot-safe"
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  [ "$CPX7_READY" = "yes" ] && return 0
+  echo -e "\n${CPX_CYAN}--- VM safety: disk, login, boot and network state before the first change ---${N}"
+  if ! { : > "$t"; } 2>/dev/null; then
+    err "The system disk cannot be written to (often a disk error). Restart the VM or go back to a snapshot, then run this script again."
+    exit 1
+  fi
+  rm -f "$t"
+  ext7_need_space
+  m=$(awk '/^(MemAvailable|SwapFree):/ {s += $2} END {print s + 0}' /proc/meminfo 2>/dev/null)
+  [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ] && [ "$m" -lt 409600 ] && warn "Little free memory ($((m / 1024)) MB) - close the browser and other programs while this runs"
+  mkdir -p "$s" 2>/dev/null && chmod 700 "$s" 2>/dev/null
+  for p in $CPX7_SAFE_PATHS; do
+    { [ -e "$p" ] || [ -L "$p" ]; } || continue
+    mkdir -p "$s${p%/*}" 2>/dev/null
+    cp -a -- "$p" "$s$p" 2>/dev/null
+  done
+  : > "$CPX7_REPORT" 2>/dev/null
+  CPX7_TARGET=$(systemctl get-default 2>/dev/null | head -n 1)
+  ext7_unit_states > "$s/units.txt" 2>/dev/null
+  for p in $CPX7_SUID; do [ -f "$p" ] && [ ! -L "$p" ] && stat -c '%a %U:%G %n' -- "$p" 2>/dev/null; done > "$s/suid.txt" 2>/dev/null
+  CPX7_KERNELS=$(ext7_kernels | grep -c .)
+  visudo -c >/dev/null 2>&1 && CPX7_VISUDO_OK="yes"
+  sudo -n true >/dev/null 2>&1 < /dev/null && CPX7_SUDO_OK="yes"
+  ext7_login_ok "$(ext7_login_user)" && CPX7_LOGIN_OK="yes"
+  command -v findmnt >/dev/null 2>&1 && findmnt --verify >/dev/null 2>&1 && CPX7_FSTAB_OK="yes"
+  ext7_has_route && CPX7_ROUTE="yes"
+  ext7_dns_works && CPX7_DNS="yes"
+  CPX7_READY="yes"
+  # A closed terminal window no longer stops the script half way; Ctrl+C leaves the VM in a good state.
+  trap '' HUP
+  trap ext7_on_stop INT TERM
+  log "[CPX7] copies of the login and boot files are in $s"
+  return 0
+}
+
+ext7_on_stop() {
+  trap '' INT TERM
+  [ "$CPX7_STOPPING" = "yes" ] && return 0
+  CPX7_STOPPING="yes"
+  echo
+  warn "Stopped early. Checking that the VM can still start, log in and go online (a few seconds)..."
+  ext7_safety_check
+  echo "Not everything was fixed yet - run the script again to finish."
+  exit 130
+}
+
+# --- CPX7-1: after the last change ------------------------------------------------------------------------------
+# Puts one file or folder back to the copy made before the first change.
+ext7_put_back() {
+  local f="$1" s="$CPX_BACKUP_DIR/boot-safe$1"
+  { [ -e "$s" ] || [ -L "$s" ]; } || return 1
+  command -v chattr >/dev/null 2>&1 && [ -f "$f" ] && chattr -ia -- "$f" 2>/dev/null
+  if [ -d "$s" ] && [ ! -L "$s" ]; then mkdir -p "$f" && cp -a -- "$s/." "$f/" 2>/dev/null
+  else rm -f -- "$f" 2>/dev/null; cp -a -- "$s" "$f" 2>/dev/null; fi
+}
+
+# success=N in a PAM stack may not land on a line that always refuses.
+ext7_pam_jumps_ok() {
+  awk '
+    /^[ \t]*(#|$)/ { next }
+    /^[ \t]*@include/ || /^[ \t]*-?(auth|account|password|session)[ \t]+(include|substack)[ \t]/ { mixed = 1; next }
+    {
+      l = $0; sub(/#.*/, "", l); sub(/^[ \t]*-?/, "", l)
+      t = l; sub(/[ \t].*$/, "", t)
+      sub(/^[^ \t]+[ \t]+/, "", l)
+      if (substr(l, 1, 1) == "[") { c = l; sub(/\].*$/, "]", c); sub(/^\[[^]]*\][ \t]*/, "", l) }
+      else { c = l; sub(/[ \t].*$/, "", c); sub(/^[^ \t]+[ \t]+/, "", l) }
+      n[t]++; ctl[t, n[t]] = c; mod[t, n[t]] = l
+    }
+    END {
+      if (mixed) exit 0
+      for (t in n) for (i = 1; i <= n[t]; i++) if (match(ctl[t, i], /success=[0-9]+/)) {
+        k = substr(ctl[t, i], RSTART + 8, RLENGTH - 8) + 0
+        if (k > n[t] - i) exit 1
+        j = i + k + 1
+        if (j <= n[t] && (mod[t, j] ~ /pam_deny[.]so/ || mod[t, j] ~ /pam_faillock[.]so.*authfail/)) exit 1
+      }
+      exit 0
+    }' "$1"
+}
+
+# Prints what is wrong with a PAM file (status 0 = something is wrong).
+ext7_pam_bad() {
+  local f="$1" d="${1%/*}" line prev="" ctl mod
+  local re='^(-?)(auth|account|password|session)[[:space:]]+(\[[^]]*\]|[^[:space:]]+)[[:space:]]+([^[:space:]]+)'
+  while IFS= read -r line <&3 || [ -n "$line" ]; do
+    line="$prev$line"; prev=""
+    if [[ "$line" == *'\' ]]; then prev="${line%\\} "; continue; fi
+    line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"
+    [ -n "$line" ] || continue
+    if [[ "$line" =~ ^@include[[:space:]]+([^[:space:]]+) ]]; then
+      [ -f "$d/${BASH_REMATCH[1]}" ] || { echo "includes the missing file ${BASH_REMATCH[1]}"; return 0; }
+      continue
+    fi
+    [[ "$line" =~ $re ]] || continue
+    ctl="${BASH_REMATCH[3]}"; mod="${BASH_REMATCH[4]}"
+    case "$ctl" in
+      include|substack) [ -f "$d/$mod" ] || [ -f "$mod" ] || { echo "includes the missing file $mod"; return 0; }; continue ;;
+      optional) continue ;;
+    esac
+    [ -n "${BASH_REMATCH[1]}" ] || [[ "${BASH_REMATCH[3]}" == *module_unknown=ignore* ]] && continue
+    if [[ "$mod" == /* ]]; then [ -f "$mod" ] || { echo "needs the missing module $mod"; return 0; }
+    else ext_pam_module_path "$mod" >/dev/null || { echo "needs the missing module $mod"; return 0; }; fi
+  done 3< "$f"
+  ext7_pam_jumps_ok "$f" || { echo "a correct password would be refused"; return 0; }
+  return 1
+}
+
+ext7_check_pam() {
+  local f why s="$CPX_BACKUP_DIR/boot-safe" n=0 u
+  for f in /etc/pam.d/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.dpkg-*|*.ucf-*|*~|*.cpbak|*.bak) continue ;; esac
+    n=$((n + 1))
+    why=$(ext7_pam_bad "$f") || continue
+    if [ -f "$s$f" ] && ! cmp -s "$s$f" "$f" && ! ext7_pam_bad "$s$f" >/dev/null && ext7_put_back "$f"; then ext7_fix "$f put back to the earlier version" "$why"
+    else ext7_bad "$f $why - logging in with that service may fail"; fi
+  done
+  u=$(ext7_login_user)
+  if [ "$CPX7_LOGIN_OK" = "yes" ] && ! ext7_login_ok "$u"; then
+    ext7_put_back /etc/pam.d; ext7_put_back /etc/security
+    if ext7_login_ok "$u"; then ext7_fix "login rules (PAM) put back to the earlier version" "$u could no longer log in"
+    else
+      ext7_put_back /etc/nsswitch.conf; ext7_put_back /etc/login.defs
+      if ext7_login_ok "$u"; then ext7_fix "/etc/nsswitch.conf put back" "$u could no longer log in"
+      else ext7_bad "A test login of $u fails - keep this window open and test 'su - $u' before you restart"; fi
+    fi
+  else ext7_ok "login rules: $n PAM files checked, test login of $u works"; fi
+}
+
+ext7_check_sudo() {
+  local f
+  command -v visudo >/dev/null 2>&1 || return 0
+  if ! visudo -c >/dev/null 2>&1; then
+    if [ "$CPX7_VISUDO_OK" = "yes" ] && ext7_put_back /etc/sudoers && ext7_put_back /etc/sudoers.d && visudo -c >/dev/null 2>&1; then
+      ext7_fix "sudo settings put back to the earlier version" "visudo reported an error"
+    else ext7_bad "visudo -c reports an error in the sudo settings"; fi
+  fi
+  if [ "$CPX7_SUDO_OK" = "yes" ] && ! sudo -n true >/dev/null 2>&1 < /dev/null; then
+    f=/etc/sudoers
+    if ! grep -Eq '^[[:space:]]*root[[:space:]]+ALL=' "$f"; then
+      printf 'root ALL=(ALL:ALL) ALL\n' >> "$f"
+      visudo -c >/dev/null 2>&1 || ext7_put_back "$f"
+    fi
+    if sudo -n true >/dev/null 2>&1 < /dev/null; then ext7_fix "sudo works again"; else ext7_bad "sudo no longer works - keep this window open and check /etc/sudoers and /etc/pam.d/sudo"; fi
+  else ext7_ok "sudo settings are valid"; fi
+}
+
+# usable = has a password, not locked, not expired, has a shell
+ext7_can_login() {
+  local h e sh today
+  h=$(getent shadow "$1" 2>/dev/null | cut -d: -f2); e=$(getent shadow "$1" 2>/dev/null | cut -d: -f8)
+  sh=$(getent passwd "$1" 2>/dev/null | cut -d: -f7)
+  today=$(( $(date +%s) / 86400 ))
+  case "$h" in ''|'!'*|'*'*) return 1 ;; esac
+  case "$sh" in */nologin|*/false) return 1 ;; esac
+  [[ "$e" =~ ^[0-9]+$ ]] && [ "$e" -le "$today" ] && return 1
+  return 0
+}
+
+ext7_check_admin() {
+  local u op="" h found=""
+  [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null 2>&1 && op="$SUDO_USER"
+  for u in $(getent group sudo admin wheel 2>/dev/null | cut -d: -f4 | tr ',' ' '); do ext7_can_login "$u" && found="$found $u"; done
+  if [ -n "$op" ]; then
+    h=$(getent shadow "$op" 2>/dev/null | cut -d: -f2)
+    if ! ext7_can_login "$op" && ext7_shadow_was_usable "$op"; then
+      case "$h" in '!'[!\*!]*) usermod -U "$op" >/dev/null 2>&1 ;; esac
+      usermod -e '' "$op" >/dev/null 2>&1
+      ext7_can_login "$op" && ext7_fix "account $op unlocked" "it is the account you are using"
+    fi
+  fi
+  if [ -n "$found" ]; then ext7_ok "administrators who can log in:$found"
+  elif [ -n "$op" ] && ext7_can_login "$op" && getent group sudo >/dev/null 2>&1 && usermod -aG sudo "$op" >/dev/null 2>&1; then
+    ext7_fix "$op is an administrator again" "no administrator was left"
+  elif ext7_can_login root; then ext7_ok "root can log in"
+  else ext7_bad "No administrator can log in with a password - before you close this window run: sudo passwd ${op:-NAME}"; fi
+}
+ext7_shadow_was_usable() {
+  local h
+  h=$(awk -F: -v u="$1" '$1 == u {print $2}' "$CPX_BACKUP_DIR/boot-safe/etc/shadow" 2>/dev/null)
+  case "$h" in ''|'!'*|'*'*) return 1 ;; esac
+  return 0
+}
+
+ext7_check_files() {
+  local f bad="" p need m o cur
+  awk -F: '$1 == "root" && $3 == 0 {ok = 1} END {exit !ok}' /etc/passwd 2>/dev/null || { ext7_put_back /etc/passwd && ext7_fix "/etc/passwd put back" "root was missing"; bad=1; }
+  grep -q '^root:' /etc/shadow 2>/dev/null || { ext7_put_back /etc/shadow && ext7_fix "/etc/shadow put back" "root was missing"; bad=1; }
+  grep -q '^root:' /etc/group 2>/dev/null || { ext7_put_back /etc/group && ext7_fix "/etc/group put back" "root was missing"; bad=1; }
+  if [ -f /etc/nsswitch.conf ] && ! { grep -Eq '^[[:space:]]*passwd:.*(files|compat)' /etc/nsswitch.conf && grep -Eq '^[[:space:]]*shadow:.*(files|compat)' /etc/nsswitch.conf; }; then
+    ext7_put_back /etc/nsswitch.conf && ext7_fix "/etc/nsswitch.conf put back" "local accounts were not looked up"; bad=1
+  fi
+  [ -x /bin/sh ] || { [ -x /bin/dash ] && ln -sf dash /bin/sh && ext7_fix "/bin/sh"; bad=1; }
+  # programs and users must be able to read these; anything tighter breaks logins, the desktop or name lookups
+  while read -r p need <&3; do
+    [ -e "$p" ] || continue
+    cur=$(stat -L -c %a -- "$p" 2>/dev/null); [[ "$cur" =~ ^[0-7]+$ ]] || continue
+    [ $(( 8#$cur & 8#$need )) -eq $(( 8#$need )) ] && continue
+    m=$(printf '%o' $(( 8#$cur | 8#$need )))
+    chmod "$m" "$p" 2>/dev/null && ext7_fix "$p permissions" "$cur -> $m"; bad=1
+  done 3<<'CPX7MODES'
+/ 555
+/etc 555
+/usr 555
+/usr/bin 555
+/usr/sbin 555
+/usr/lib 555
+/usr/share 555
+/var 555
+/var/lib 555
+/home 111
+/run 555
+/dev 555
+/tmp 1777
+/var/tmp 1777
+/dev/shm 1777
+/dev/null 666
+/dev/zero 666
+/dev/full 666
+/dev/random 444
+/dev/urandom 444
+/dev/tty 666
+/etc/passwd 444
+/etc/group 444
+/etc/nsswitch.conf 444
+/etc/hosts 444
+/etc/resolv.conf 444
+/etc/login.defs 444
+/etc/profile 444
+/etc/bash.bashrc 444
+/etc/environment 444
+/etc/shells 444
+/etc/machine-id 444
+/etc/localtime 444
+/etc/fstab 444
+/etc/ld.so.cache 444
+/etc/ld.so.conf 444
+/etc/pam.d 555
+/etc/security 555
+/etc/default 555
+/etc/X11 555
+/etc/ssl/certs 555
+/usr/bin/sudo 111
+CPX7MODES
+  for p in / /etc /usr /var /bin /sbin; do
+    [ -d "$p" ] || continue
+    o=$(stat -L -c %u -- "$p" 2>/dev/null)
+    [ -z "$o" ] || [ "$o" = 0 ] || { chown root:root "$p" 2>/dev/null && ext7_fix "$p belongs to root again"; bad=1; }
+  done
+  if [ -e /dev/null ] && [ ! -c /dev/null ]; then rm -f /dev/null; mknod -m 666 /dev/null c 1 3 2>/dev/null && ext7_fix "/dev/null was an ordinary file"; bad=1; fi
+  while read -r m o f <&3; do
+    [ -f "$f" ] || continue
+    cur=$(stat -c '%a %U:%G' -- "$f" 2>/dev/null)
+    [ "$cur" = "$m $o" ] && continue
+    # only bring back what login needs: the owner and a lost set-user/set-group bit
+    [ $(( 8#$m & 8#6000 )) -ne 0 ] && [[ "$o" == root:* ]] || continue
+    m=$(printf '%o' $(( 8#$m & ~8#022 )))
+    [ $(( 8#${cur%% *} & 8#6000 )) -eq $(( 8#$m & 8#6000 )) ] && [ "${cur#* }" = "$o" ] && continue
+    chown "$o" -- "$f" 2>/dev/null; chmod "$m" -- "$f" 2>/dev/null && ext7_fix "$f" "$cur -> $m $o"; bad=1
+  done 3< "$CPX_BACKUP_DIR/boot-safe/suid.txt"
+  [ -n "$bad" ] || ext7_ok "account files, folder permissions and login programs"
+}
+
+ext7_check_homes() {
+  local u uid gid h f own m bad=""
+  while IFS=: read -r u _ uid gid _ h _ <&3; do
+    [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+    case "$h" in /home/?*) ;; *) continue ;; esac
+    [ -d "$h" ] && [ ! -L "$h" ] || continue
+    ext_is_authorized "$u" || ext_is_operator "$u" || continue
+    own=$(stat -c %u -- "$h" 2>/dev/null); m=$(stat -c %a -- "$h" 2>/dev/null)
+    [ "$own" = "$uid" ] || { chown "$uid:$gid" -- "$h" 2>/dev/null && ext7_fix "$h belongs to $u again" "the desktop would not start"; bad=1; }
+    [[ "$m" =~ ^[0-7]+$ ]] && [ $(( 8#$m & 8#700 )) -ne $(( 8#700 )) ] && { chmod u+rwx -- "$h" 2>/dev/null && ext7_fix "$h permissions" "$u could not use the folder"; bad=1; }
+    for f in .Xauthority .ICEauthority .profile .bashrc .config .cache .local .dbus .gnupg .ssh; do
+      [ -e "$h/$f" ] && [ ! -L "$h/$f" ] || continue
+      [ "$(stat -c %u -- "$h/$f" 2>/dev/null)" = "$uid" ] && continue
+      chown "$uid:$gid" -- "$h/$f" 2>/dev/null && ext7_fix "$h/$f belongs to $u again"; bad=1
+    done
+  done 3< /etc/passwd
+  [ -n "$bad" ] || ext7_ok "home folders belong to their users"
+}
+
+ext7_kernels() {
+  local k v
+  for k in /boot/vmlinuz-*; do
+    [ -f "$k" ] || continue
+    v="${k#/boot/vmlinuz-}"
+    case "$v" in *.old|*.dpkg-*|*.signed|*.unsigned|*rescue*) continue ;; esac
+    printf '%s\n' "$v"
+  done
+}
+
+ext7_check_boot() {
+  local v n=0 k bad="" g=/boot/grub/grub.cfg s="$CPX_BACKUP_DIR/boot-safe"
+  while IFS= read -r v <&3; do
+    n=$((n + 1))
+    [ -s "/boot/initrd.img-$v" ] && continue
+    command -v update-initramfs >/dev/null 2>&1 && [ -d "/lib/modules/$v" ] || continue
+    k=$(ext7_free_k /boot)
+    bad=1
+    if [ "${k:-0}" -gt 122880 ] && update-initramfs -c -k "$v" >/dev/null 2>&1 && [ -s "/boot/initrd.img-$v" ]; then ext7_fix "/boot/initrd.img-$v" "the start-up image of this kernel was missing"
+    else ext7_bad "Kernel $v has no start-up image - run: sudo update-initramfs -c -k $v"; fi
+  done 3< <(ext7_kernels)
+  [ "$n" -eq 0 ] && [ "$CPX7_KERNELS" -gt 0 ] && { ext7_bad "No Linux kernel is left in /boot - do not restart. Run: sudo apt-get install --reinstall linux-image-$(uname -r)"; bad=1; }
+  if [ -f /etc/default/grub ] && ! bash -n /etc/default/grub 2>/dev/null; then
+    ext7_put_back /etc/default/grub && ext7_fix "/etc/default/grub put back" "it had a syntax error"; bad=1
+  fi
+  if [ -s "$s$g" ] && ! ext7_grub_ok "$g"; then
+    bad=1
+    command -v update-grub >/dev/null 2>&1 && update-grub >/dev/null 2>&1
+    if ext7_grub_ok "$g"; then ext7_fix "$g" "start menu written again"
+    elif ext7_put_back "$g" && ext7_grub_ok "$g"; then ext7_fix "$g put back to the earlier version"
+    else ext7_bad "$g looks damaged - run: sudo update-grub"; fi
+  fi
+  [ -n "$bad" ] || ext7_ok "boot files ($n kernels)"
+}
+ext7_grub_ok() {
+  [ -s "$1" ] && grep -Eq '^[[:space:]]*(linux|linux16|linuxefi|configfile|blscfg)([[:space:]]|$)' "$1" || return 1
+  command -v grub-script-check >/dev/null 2>&1 || return 0
+  grub-script-check "$1" >/dev/null 2>&1
+}
+
+ext7_check_fstab() {
+  local s="$CPX_BACKUP_DIR/boot-safe/etc/fstab" f=/etc/fstab
+  [ -f "$f" ] || { [ -f "$s" ] && ext7_put_back "$f" && ext7_fix "$f put back" "it was missing"; return 0; }
+  if [ -f "$s" ] && ! cmp -s "$s" "$f"; then
+    if { awk '$1 !~ /^#/ && $2 == "/" {ok = 1} END {exit !ok}' "$s" && ! awk '$1 !~ /^#/ && $2 == "/" {ok = 1} END {exit !ok}' "$f"; } ||
+       { [ "$CPX7_FSTAB_OK" = "yes" ] && ! findmnt --verify >/dev/null 2>&1; }; then
+      ext7_put_back "$f" && ext7_fix "$f put back to the earlier version" "the VM might not have started"
+      return 0
+    fi
+  fi
+  ext7_ok "disk list (/etc/fstab)"
+}
+
+ext7_check_units() {
+  local u en act now bad="" t
+  while read -r u en act <&3; do
+    [ -n "$u" ] || continue
+    now=$(systemctl is-enabled "$u" 2>/dev/null | head -n 1)
+    if [ "$en" != "$now" ]; then
+      case "$en:$now" in
+        enabled*:masked*|enabled*:disabled|static:masked*|indirect:masked*|alias:masked*|generated:masked*|disabled:masked*)
+          systemctl unmask "$u" >/dev/null 2>&1
+          case "$en" in enabled*) systemctl enable "$u" >/dev/null 2>&1 ;; esac
+          ext7_fix "$u starts with the VM again" "was $en, had become $now"; bad=1 ;;
+      esac
+    fi
+    if [ "$act" = "active" ] && ! systemctl is-active --quiet "$u" 2>/dev/null; then
+      systemctl start "$u" >/dev/null 2>&1; sleep 1; bad=1
+      if systemctl is-active --quiet "$u" 2>/dev/null; then ext7_fix "$u is running again"; else ext7_bad "$u was running before and does not start any more - see: systemctl status $u"; fi
+    fi
+  done 3< "$CPX_BACKUP_DIR/boot-safe/units.txt"
+  t=$(systemctl get-default 2>/dev/null | head -n 1)
+  if [ "$CPX7_TARGET" = "graphical.target" ] && [ "$t" != "$CPX7_TARGET" ]; then
+    systemctl set-default graphical.target >/dev/null 2>&1 && ext7_fix "the VM starts to the desktop again" "was $t"; bad=1
+  fi
+  [ -n "$bad" ] || ext7_ok "login screen, network and VM tool services"
+}
+
+# "blacklist x" / "install x /bin/false" for a driver this VM starts from
+ext7_modprobe_bad() {
+  local m
+  [[ "$1" =~ ^[[:space:]]*(blacklist|install)[[:space:]]+([A-Za-z0-9_-]+) ]] || return 1
+  m="${BASH_REMATCH[2]//-/_}"
+  if [ "${BASH_REMATCH[1]}" = install ]; then [[ "$1" =~ /(true|false)[[:space:]]*$ ]] || return 1; fi
+  case "$CPX7_NEED" in *" $m "*) return 0 ;; esac
+  return 1
+}
+ext7_check_drivers() {
+  local d src fs m f bad=""
+  CPX7_NEED=" "
+  for d in / /boot /boot/efi /usr /var /home; do
+    read -r src fs <<< "$(findmnt -nro SOURCE,FSTYPE "$d" 2>/dev/null | head -n 1)"
+    [ -n "$src" ] || continue
+    [ -n "$fs" ] && CPX7_NEED="$CPX7_NEED${fs//-/_} "
+    [ "$fs" = vfat ] && CPX7_NEED="${CPX7_NEED}fat nls_cp437 nls_iso8859_1 nls_ascii nls_utf8 "
+    lsblk -nso TRAN "${src%%[*}" 2>/dev/null | grep -q usb && CPX7_NEED="${CPX7_NEED}usb_storage uas "
+  done
+  grep -Eq ' /snap/[^ ]+ squashfs ' /proc/mounts 2>/dev/null && CPX7_NEED="${CPX7_NEED}squashfs loop "
+  for d in /sys/class/net/*/device/driver/module; do
+    [ -e "$d" ] || continue
+    m=$(readlink -f -- "$d" 2>/dev/null); m="${m##*/}"
+    [ -n "$m" ] && CPX7_NEED="$CPX7_NEED${m//-/_} "
+  done
+  for f in /etc/modprobe.d/*.conf; do
+    [ -f "$f" ] && ext_comment_lines "$f" "vm-safety" ext7_modprobe_bad && { ext7_fix "$f" "it blocked a driver this VM needs"; bad=1; }
+  done
+  [ -n "$bad" ] || ext7_ok "no driver this VM needs is blocked"
+}
+
+ext7_check_network() {
+  local u i=0 bad=""
+  if [ "$CPX7_ROUTE" = "yes" ] && ! ext7_has_route; then
+    bad=1
+    for u in NetworkManager systemd-networkd networking; do
+      grep -q "^$u.service .* active" "$CPX_BACKUP_DIR/boot-safe/units.txt" 2>/dev/null && systemctl restart "$u" >/dev/null 2>&1
+    done
+    while ! ext7_has_route && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+    if ext7_has_route; then ext7_fix "network connection is back"; else ext7_bad "The network connection is gone - scoring needs it. Run: sudo systemctl restart NetworkManager"; fi
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status verbose 2>/dev/null | grep -Eq '(deny|reject) [(]outgoing[)]'; then
+    ufw default allow outgoing >/dev/null 2>&1 && ext7_fix "firewall lets the VM reach the scoring server" "outgoing traffic was blocked"; bad=1
+  fi
+  if [ "$CPX7_DNS" = "yes" ] && ! ext7_dns_works; then
+    bad=1
+    [ -s /etc/resolv.conf ] || ext7_put_back /etc/resolv.conf
+    systemctl is-active --quiet systemd-resolved 2>/dev/null && systemctl restart systemd-resolved >/dev/null 2>&1
+    sleep 1
+    if ! ext7_dns_works; then ext7_put_back /etc/resolv.conf; ext7_put_back /etc/nsswitch.conf; sleep 1; fi
+    if ext7_dns_works; then ext7_fix "internet names can be looked up again"; else ext7_bad "Internet names cannot be looked up any more (DNS) - check /etc/resolv.conf"; fi
+  fi
+  [ -n "$bad" ] || ext7_ok "network connection"
+}
+
+ext7_check_packages() {
+  command -v dpkg >/dev/null 2>&1 || return 0
+  if ! dpkg --audit 2>/dev/null | grep -q .; then ext7_ok "no half-installed packages"; return 0; fi
+  if ext_apt_busy; then ext7_bad "Another package job is still running - wait for it before you restart the VM"; return 0; fi
+  DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a >> "${LOG:-/dev/null}" 2>&1
+  if dpkg --audit 2>/dev/null | grep -q .; then ext7_bad "Some packages are only half installed - run: sudo dpkg --configure -a && sudo apt-get -f install"
+  else ext7_fix "half-installed packages finished"; fi
+}
+
+ext7_safety_check() {
+  local step
+  [ "$CPX7_READY" = "yes" ] || return 0
+  echo -e "\n${CPX_CYAN}=== VM safety check: can it still start, log in and go online? ===${N}"
+  CPX7_OK=0; CPX7_FIXED=0; CPX7_BAD=0
+  printf 'VM safety check %s\n' "$(date '+%F %T' 2>/dev/null)" >> "$CPX7_REPORT" 2>/dev/null
+  for step in ext7_check_packages ext7_check_files ext7_check_pam ext7_check_sudo ext7_check_admin ext7_check_homes ext7_check_boot ext7_check_fstab ext7_check_drivers ext7_check_units ext7_check_network; do
+    "$step"
+  done
+  if [ "$CPX7_BAD" -eq 0 ]; then ext_hc "VM safety check ($CPX7_OK areas fine, $CPX7_FIXED repaired)" PASS "$CPX7_REPORT"
+  else ext_hc "VM safety check" FAIL "$CPX7_BAD need a look BEFORE you restart the VM: $CPX7_REPORT"; fi
+  return 0
+}
+
+# --- CPX7-2: start-up tricks that open a root shell without a password -----------------------------------------
+ext7_sulogin_bad() { [[ "$1" =~ SYSTEMD_SULOGIN_FORCE[[:space:]]*=[[:space:]]*\"?(1|yes|true) ]]; }
+ext7_rescue_shell() {
+  local u f d
+  for u in rescue emergency console-getty; do
+    f="/etc/systemd/system/$u.service"
+    if [ -f "$f" ] && [ ! -L "$f" ] && ext_may_destroy; then ext_quarantine "$f" "replaces the protected $u start-up mode"; fi
+    d="/etc/systemd/system/$u.service.d"
+    for f in "$d"/*.conf; do
+      [ -f "$f" ] || continue
+      if grep -E '^[[:space:]]*(Environment=.*SYSTEMD_SULOGIN_FORCE|ExecStart(Pre)?=.*/(ba|da|z)?sh([[:space:]"]|$))' "$f" | grep -qv sulogin; then
+        if ext_may_destroy; then ext_quarantine "$f" "recovery mode gives a root shell without a password"; else ext_todo "boot7" "$f gives a root shell without a password in recovery mode"; fi
+      fi
+    done
+  done
+  for f in /etc/systemd/system.conf /etc/systemd/system.conf.d/*.conf /etc/environment; do
+    [ -f "$f" ] && ext_comment_lines "$f" "boot7" ext7_sulogin_bad
+  done
+  f=/etc/default/grub
+  if grep -qs 'SYSTEMD_SULOGIN_FORCE' "$f" && ext6_sed "$f" "boot7" "recovery mode asks for a password" "" 's/[[:space:]]*systemd[.]setenv=SYSTEMD_SULOGIN_FORCE=[a-z0-9]*//g' && command -v update-grub >/dev/null 2>&1; then
+    update-grub >/dev/null 2>&1 || { ext_restore "$f"; update-grub >/dev/null 2>&1; }
+  fi
+  # a console that logs somebody in by itself
+  for f in /etc/systemd/system/getty@*.service.d/*.conf /etc/systemd/system/serial-getty@*.service.d/*.conf; do
+    [ -f "$f" ] || continue
+    grep -Eq '^[[:space:]]*ExecStart=.*(--autologin|[[:space:]]-a)[[:space:]=]+[A-Za-z_]' "$f" && ext_may_destroy && ext_quarantine "$f" "logs somebody in on the console without a password"
+  done
+  systemctl daemon-reload >/dev/null 2>&1
+  return 0
+}
+
+# --- CPX7-3: lines hidden in the personal settings of editors, git, gdb, tmux, Python ---------------------------
+ext7_dot_bad() {
+  local lc="${1#"${1%%[![:space:]]*}"}"
+  case "$lc" in ''|'"'*|'#'*|';'*) return 1 ;; esac
+  # the command part of: autocmd ... !cmd / run-shell "cmd" / alias = !cmd / pager = cmd / python os.system("cmd")
+  ext_line_is_malicious "$lc" && return 0
+  [[ "$lc" == *'!'* ]] && ext_line_is_malicious "${lc#*!}" && return 0
+  [[ "$lc" =~ ^[A-Za-z.]+[[:space:]]*=[[:space:]]*(.+)$ ]] && ext_line_is_malicious "${BASH_REMATCH[1]}" && return 0
+  [[ "$lc" =~ ^(shell|run-shell|exec|screen)[[:space:]]+(.+)$ ]] && ext_line_is_malicious "${BASH_REMATCH[2]}"
+}
+ext7_dot_files() {
+  local h f
+  while IFS= read -r h <&4; do
+    for f in "$h/.vimrc" "$h/.vim/vimrc" "$h/.config/nvim/init.vim" "$h/.gdbinit" "$h/.config/gdb/gdbinit" "$h/.gitconfig" "$h/.config/git/config" "$h/.tmux.conf" "$h/.screenrc" "$h/.pythonrc" "$h/.pythonrc.py" "$h/.pystartup" "$h/.nanorc" "$h/.lessfilter" "$h/.Rprofile" "$h/.irbrc"; do
+      ext7_dot_clean "$f"
+    done
+    f="$h/.ssh/rc"
+    [ -f "$f" ] && ext_file_has_backdoor "$f" && ext_may_destroy && ext_quarantine "$f" "runs at every SSH login"
+  done 4< <(ext_homes)
+  for f in /etc/vim/vimrc /etc/vim/vimrc.local /etc/gdb/gdbinit /etc/gitconfig /etc/tmux.conf /etc/screenrc /etc/nanorc; do ext7_dot_clean "$f"; done
+  # git hooks run whenever somebody commits or pulls
+  while IFS= read -r -d '' f <&4; do
+    case "$f" in *.sample) continue ;; esac
+    ext_file_has_backdoor "$f" || continue
+    if ext_may_destroy; then ext_quarantine "$f" "git hook with a backdoor"; else ext_todo "persist7" "Git hook looks like a backdoor: $f"; fi
+  done 4< <(timeout 60 find /home /root /opt /srv /var/www -xdev -maxdepth 7 -type f -path '*git/hooks/*' -print0 2>/dev/null)
+  return 0
+}
+ext7_dot_clean() {
+  local f="$1" c="#" line tmp n=0
+  [ -f "$f" ] && [ ! -L "$f" ] && grep -Iq . -- "$f" 2>/dev/null || return 0
+  case "${f##*/}" in .vimrc|vimrc*|init.vim) c='"' ;; esac
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 0
+  while IFS= read -r line <&3 || [ -n "$line" ]; do
+    if ext7_dot_bad "$line"; then printf '%s CPX-disabled: %s\n' "$c" "$line" >> "$tmp"; n=$((n + 1)); else printf '%s\n' "$line" >> "$tmp"; fi
+  done 3< "$f"
+  if [ "$n" -gt 0 ]; then
+    ext_backup "$f"
+    cat "$tmp" > "$f"
+    ext_change "persist7" "$f" "switched off $n hidden command(s)" "ran whenever the program was opened"
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+# PAM lines that hand the login to a script (pam_script, pam_python) and process managers used as a hiding place
+ext7_pam_script_bad() {
+  local a
+  [[ "$1" =~ ^[[:space:]]*# ]] && return 1
+  [[ "$1" =~ pam_(python|script)[0-9]*[.]so([[:space:]]+(.*))?$ ]] || return 1
+  for a in ${BASH_REMATCH[3]}; do case "$a" in dir=/*) a="${a#dir=}" ;; /*) ;; *) continue ;; esac; ext_pkg_owned "$a" && return 1; done
+  return 0
+}
+ext7_hidden_programs() {
+  local f line cmd
+  for f in /etc/pam.d/*; do [ -f "$f" ] && ext_comment_lines "$f" "pam7" ext7_pam_script_bad; done
+  for f in /etc/supervisor/conf.d/*.conf /etc/supervisor/supervisord.conf /etc/monit/conf.d/* /etc/monit/monitrc /etc/monit/conf-enabled/* /var/spool/incron/* /etc/incron.d/*; do
+    [ -f "$f" ] && grep -Iq . -- "$f" 2>/dev/null || continue
+    while IFS= read -r line <&3 || [ -n "$line" ]; do
+      case "$f" in
+        */supervisor/*) [[ "$line" =~ ^[[:space:]]*command[[:space:]]*=[[:space:]]*(.+)$ ]] || continue; cmd="${BASH_REMATCH[1]}" ;;
+        */monit/*) [[ "$line" =~ (exec|start[[:space:]]+program|stop[[:space:]]+program)[[:space:]]*=?[[:space:]]*\"([^\"]+)\" ]] || continue; cmd="${BASH_REMATCH[2]}" ;;
+        *) read -r _ _ cmd <<< "$line" ;;
+      esac
+      ext_line_is_malicious "$cmd" || continue
+      if ext_may_destroy; then ext_quarantine "$f" "starts: ${cmd:0:120}"; else ext_todo "persist7" "$f starts a suspicious program: ${cmd:0:120}"; fi
+      case "$f" in */supervisor/*) supervisorctl reread >/dev/null 2>&1; supervisorctl update >/dev/null 2>&1 ;; */monit/*) monit reload >/dev/null 2>&1 ;; esac
+      break
+    done 3< "$f"
+  done
+  ext6_wanted incron || ext_svc_off incron.service "runs commands when files change; the README does not mention it"
+  f=/etc/supervisor/supervisord.conf
+  if [ -f "$f" ] && grep -Eq '^[[:space:]]*port[[:space:]]*=[[:space:]]*([*]|0[.]0[.]0[.]0)?:[0-9]+' "$f" && ! ext6_wanted supervisor; then
+    ext6_sed "$f" "services7" "control page only on this computer" "" 's/^([[:space:]]*port[[:space:]]*=[[:space:]]*)([*]|0[.]0[.]0[.]0)?:([0-9]+)/\1127.0.0.1:\3/' && ext_restart_or_restore supervisor "$f"
+  fi
+  f=/etc/monit/monitrc
+  if [ -f "$f" ] && grep -Eq '^[[:space:]]*allow[[:space:]]+admin:monit' "$f"; then ext_todo "services7" "Monit still uses its standard password (admin:monit) in $f"; fi
+  return 0
+}
+
+# --- CPX7-4: servers the README needs, set up more tightly ------------------------------------------------------
+ext7_xml_ok() {
+  if command -v xmllint >/dev/null 2>&1; then xmllint --noout "$1" >/dev/null 2>&1
+  # python3-minimal has no xml module: then nothing can check the file, and the edit counts as good
+  elif python3 -I -c 'import xml.dom.minidom' >/dev/null 2>&1; then python3 -I -c 'import sys,xml.dom.minidom as m; m.parse(sys.argv[1])' "$1" >/dev/null 2>&1
+  else return 0; fi
+}
+# Tomcat accounts with a standard password or the same password as the name
+ext7_tomcat_line() {
+  awk '
+    function attr(s, k,   r) { r = s; if (!match(r, "[ \t]" k "[ \t]*=[ \t]*\"[^\"]*\"")) return ""; r = substr(r, RSTART, RLENGTH); sub(/^[^"]*"/, "", r); sub(/"$/, "", r); return r }
+    { line = $0; was = incom
+      if (index(line, "<!--")) incom = 1
+      if (incom && index(line, "-->")) incom = 0
+      if (!was && !index(line, "<!--") && line ~ /<user[ \t]/ && line ~ /\/>[ \t\r]*$/) {
+        u = tolower(attr(line, "username")); if (u == "") u = tolower(attr(line, "name"))
+        p = tolower(attr(line, "password")); r = tolower(attr(line, "roles"))
+        if (p == "" || p == u || p ~ /^(tomcat|admin|manager|role1|both|s3cret|secret|password|changeit|changethis|root|test|123456|12345678|must-be-changed)$/) {
+          gsub(/[^a-z0-9_.]/, "", u); print "  <!-- CPX-disabled: account " u " had a standard password -->"; next
+        }
+      }
+      print
+    }' "$1"
+}
+ext7_tomcat() {
+  local f tmp d svc
+  for f in /etc/tomcat*/tomcat-users.xml /opt/tomcat*/conf/tomcat-users.xml /opt/apache-tomcat*/conf/tomcat-users.xml /usr/share/tomcat*/conf/tomcat-users.xml; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    d="${f%/*}"; svc=""
+    case "$d" in /etc/tomcat*) svc="${d##*/}" ;; *) svc="tomcat" ;; esac
+    tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || continue
+    if ext7_tomcat_line "$f" > "$tmp" && [ -s "$tmp" ] && ! cmp -s "$tmp" "$f" && ext7_xml_ok "$tmp"; then
+      ext_backup "$f"; cat "$tmp" > "$f"
+      ext_change "tomcat7" "$f" "standard accounts removed" "tomcat/tomcat, admin/admin and similar"
+      ext_restart_or_restore "$svc" "$f"
+    fi
+    rm -f "$tmp"
+    ext_tighten 640 "$f"
+    case "$d" in /etc/tomcat*) ext6_sed "$d/server.xml" "tomcat7" "remote shutdown port off" ext7_xml_ok 's/(<Server[[:space:]]+port=")8005(")/\1-1\2/' && ext_restart_or_restore "$svc" "$d/server.xml" ;; esac
+    if [ -f "$d/web.xml" ]; then
+      ext6_sed "$d/web.xml" "tomcat7" "folder listings off" ext7_xml_ok '/<param-name>listings<\/param-name>/{n;s/>[[:space:]]*true[[:space:]]*</>false</}' && ext_restart_or_restore "$svc" "$d/web.xml"
+    fi
+  done
+  return 0
+}
+
+ext7_xrdp() {
+  local f=/etc/xrdp/xrdp.ini s=/etc/xrdp/sesman.ini k ch=0
+  command -v xrdp >/dev/null 2>&1 && [ -f "$f" ] || return 0
+  ext_ini_set "$f" Globals crypt_level high xrdp7 && ch=1
+  ext_ini_set "$f" Globals ssl_protocols "TLSv1.2, TLSv1.3" xrdp7 && ch=1
+  k=$(sed -nE 's/^[[:space:]]*key_file[[:space:]]*=[[:space:]]*(.+)$/\1/p' "$f" | head -n 1); [ -n "$k" ] || k=/etc/xrdp/key.pem
+  # encrypted connections need a key that the xrdp account can read
+  if id xrdp >/dev/null 2>&1 && getent group ssl-cert >/dev/null 2>&1 && ! id -nG xrdp 2>/dev/null | grep -qw ssl-cert; then
+    case "$(readlink -f -- "$k" 2>/dev/null)" in /etc/ssl/private/*) usermod -aG ssl-cert xrdp >/dev/null 2>&1 && ch=1 ;; esac
+  fi
+  if grep -Eq '^[[:space:]]*security_layer[[:space:]]*=[[:space:]]*rdp' "$f"; then ext_ini_set "$f" Globals security_layer negotiate xrdp7 && ch=1; fi
+  if [ -s "$k" ] && id xrdp >/dev/null 2>&1 && runuser -u xrdp -- test -r "$k" 2>/dev/null; then ext_ini_set "$f" Globals security_layer tls xrdp7 && ch=1; fi
+  if [ -f "$s" ]; then
+    ext_ini_set "$s" Security AllowRootLogin false xrdp7 && ch=1
+    ext_ini_set "$s" Security MaxLoginRetry 4 xrdp7 && ch=1
+  fi
+  [ "$ch" -eq 1 ] && { ext_restart_or_restore xrdp-sesman "$s"; ext_restart_or_restore xrdp "$f"; }
+  return 0
+}
+
+ext7_cockpit() {
+  local f=/etc/cockpit/cockpit.conf ch=0
+  ext_unit_exists cockpit.socket || return 0
+  [ "${REQ_COCKPIT:-no}" = "yes" ] || return 0
+  mkdir -p /etc/cockpit
+  [ -f "$f" ] || { : > "$f"; chmod 644 "$f"; }
+  ext_ini_set "$f" WebService AllowUnencrypted false cockpit7 && ch=1
+  ext_ini_set "$f" WebService LoginTo false cockpit7 && ch=1
+  ext_ini_set "$f" Session IdleTimeout 15 cockpit7 && ch=1
+  [ -f /etc/issue.net ] && ext_ini_set "$f" Session Banner /etc/issue.net cockpit7 && ch=1
+  [ "$ch" -eq 1 ] && systemctl try-restart cockpit.service >/dev/null 2>&1
+  return 0
+}
+
+# Restarts Docker and starts the containers that ran before; puts the settings back when it fails.
+# $1 = new (the files did not exist before) or old, then the changed files
+ext7_docker_restart() {
+  local new="$1" f ids id
+  shift
+  ids=$(timeout 20 docker ps -q 2>/dev/null)
+  if ! { systemctl restart docker >/dev/null 2>&1 && sleep 2 && systemctl is-active --quiet docker 2>/dev/null; }; then
+    for f in "$@"; do if [ "$new" = "new" ]; then rm -f -- "$f"; else ext_restore "$f"; fi; done
+    systemctl reset-failed docker >/dev/null 2>&1
+    systemctl restart docker >/dev/null 2>&1
+    ext_fail "docker" "Docker did not start with the changed $*; put back"
+    for id in $ids; do timeout 60 docker start "$id" >/dev/null 2>&1; done
+    return 1
+  fi
+  for id in $ids; do timeout 60 docker start "$id" >/dev/null 2>&1; done
+  return 0
+}
+ext7_docker_defaults() {
+  local f=/etc/docker/daemon.json
+  command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null || return 0
+  [ -e "$f" ] && return 0
+  timeout 10 docker info 2>/dev/null | grep -Eq '^[[:space:]]*Swarm: active' && return 0
+  mkdir -p /etc/docker
+  printf '{\n  "no-new-privileges": true,\n  "icc": false,\n  "live-restore": true,\n  "userland-proxy": false,\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "3" }\n}\n' > "$f"
+  chmod 644 "$f"
+  ext7_docker_restart new "$f" && ext_change "docker7" "$f" "created" "safe defaults: containers cannot gain rights or reach each other"
+  return 0
+}
+
+ext7_ldap() {
+  local cur
+  command -v slapd >/dev/null 2>&1 && systemctl is-active --quiet slapd 2>/dev/null && command -v ldapmodify >/dev/null 2>&1 || return 0
+  cur=$(timeout 10 ldapsearch -Q -LLL -Y EXTERNAL -H ldapi:/// -b cn=config -s base olcDisallows 2>/dev/null) || return 0
+  case "$cur" in *bind_anon*) return 0 ;; esac
+  if printf 'dn: cn=config\nchangetype: modify\nadd: olcDisallows\nolcDisallows: bind_anon\n' | timeout 10 ldapmodify -Q -Y EXTERNAL -H ldapi:/// >/dev/null 2>&1; then
+    ext_change "ldap7" "slapd" "anonymous logins refused" "olcDisallows: bind_anon"
+  fi
+  return 0
+}
+
+ext7_mail() {
+  local c k f=/etc/dovecot/conf.d/10-ssl.conf ver ch=0
+  if [ "${REQ_MAIL:-no}" = "yes" ] && command -v postconf >/dev/null 2>&1 && [ -f /etc/postfix/main.cf ]; then
+    c=$(postconf -h smtpd_tls_cert_file 2>/dev/null); k=$(postconf -h smtpd_tls_key_file 2>/dev/null)
+    if [ -s "$c" ] && [ -s "$k" ]; then
+      ext_backup /etc/postfix/main.cf
+      case "$(postconf -h smtpd_tls_security_level 2>/dev/null)" in ''|none) postconf -e 'smtpd_tls_security_level = may' && ch=1 ;; esac
+      [ "$(postconf -h smtpd_tls_auth_only 2>/dev/null)" = "yes" ] || { postconf -e 'smtpd_tls_auth_only = yes' && ch=1; }
+      case "$(postconf -h smtpd_tls_mandatory_protocols 2>/dev/null)" in *'!TLSv1.1'*|*'>=TLSv1.2'*) ;; *) postconf -e 'smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1' && ch=1 ;; esac
+      case "$(postconf -h smtpd_tls_protocols 2>/dev/null)" in *'!TLSv1.1'*|*'>=TLSv1.2'*) ;; *) postconf -e 'smtpd_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1' && ch=1 ;; esac
+    fi
+    case "$(postconf -h smtp_tls_security_level 2>/dev/null)" in '') ext_backup /etc/postfix/main.cf; postconf -e 'smtp_tls_security_level = may' && ch=1 ;; esac
+    if [ "$ch" -eq 1 ]; then
+      if postfix check >/dev/null 2>&1; then ext_change "mail7" "postfix" "encrypted connections, old TLS versions off"; ext_restart_or_restore postfix /etc/postfix/main.cf
+      else ext_restore /etc/postfix/main.cf; ext_fail "mail7" "postfix check failed; restored"; fi
+    fi
+  fi
+  if command -v doveconf >/dev/null 2>&1 && [ -f "$f" ]; then
+    ver=$(doveconf -n 2>/dev/null | head -n 1)
+    [[ "$ver" =~ [[:space:]](2[.]3|2[.][4-9]|[3-9][.]) ]] || return 0
+    case "$(doveconf -h ssl_min_protocol 2>/dev/null)" in TLSv1.2|TLSv1.3) return 0 ;; esac
+    if ext_kv "$f" ssl_min_protocol TLSv1.2 " = " mail7; then
+      if doveconf -n >/dev/null 2>&1; then ext_restart_or_restore dovecot "$f"; else ext_restore "$f"; ext_fail "mail7" "doveconf rejected the change; restored $f"; fi
+    fi
+  fi
+  return 0
+}
+
+ext7_mysql() { timeout 20 mysql -N -B --connect-timeout=5 -e "$1" 2>/dev/null < /dev/null; }
+ext7_databases() {
+  local f v db t pre
+  for f in /etc/postgresql/*/*/postgresql.conf; do
+    [ -f "$f" ] || continue
+    v="${f#/etc/postgresql/}"; v="${v%%/*}"; v="${v%%.*}"
+    [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 10 ] || continue
+    if [ "$v" -lt 14 ] || grep -Eiq "^[[:space:]]*password_encryption[[:space:]]*=[[:space:]]*'?(md5|on)" "$f"; then
+      ext_kv "$f" password_encryption "'scram-sha-256'" " = " postgresql7 && systemctl reload "postgresql@$(printf '%s' "${f#/etc/postgresql/}" | cut -d/ -f1,2 | tr / -)" >/dev/null 2>&1
+    fi
+  done
+  # options handed to the database server from outside its settings files
+  if systemctl show-environment 2>/dev/null | grep -Eq '^MYSQLD_OPTS=.*skip.grant'; then
+    systemctl unset-environment MYSQLD_OPTS && ext_change "mysql7" "MYSQLD_OPTS" "removed" "the database accepted every login"
+    for f in mysql mariadb; do systemctl is-active --quiet "$f" 2>/dev/null && systemctl restart "$f" >/dev/null 2>&1; done
+  fi
+  for f in /etc/systemd/system/mysql.service.d/*.conf /etc/systemd/system/mysqld.service.d/*.conf /etc/systemd/system/mariadb.service.d/*.conf /etc/systemd/system/mysql.service /etc/systemd/system/mariadb.service; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -Eiq 'skip.grant.tables|--user=root' "$f" || continue
+    ext_may_destroy && ext_quarantine "$f" "the database accepted every login" && systemctl daemon-reload >/dev/null 2>&1 && systemctl restart "$(printf '%s' "$f" | grep -oE 'mysqld?|mariadb' | head -n 1)" >/dev/null 2>&1
+  done
+  # WordPress settings kept in the database: nobody signs up alone, new accounts get no rights
+  command -v mysql >/dev/null 2>&1 && ext7_mysql 'SELECT 1' | grep -q 1 || return 0
+  while IFS=$'\t' read -r db t <&3; do
+    [[ "$db" =~ ^[A-Za-z0-9_-]+$ ]] && [[ "$t" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    pre=$(ext7_mysql "SELECT COUNT(*) FROM \`$db\`.\`$t\` WHERE (option_name='users_can_register' AND option_value='1') OR (option_name='default_role' AND option_value IN ('administrator','editor','author'))")
+    [[ "$pre" =~ ^[1-9] ]] || continue
+    if ext_may_destroy; then
+      ext7_mysql "UPDATE \`$db\`.\`$t\` SET option_value='0' WHERE option_name='users_can_register'; UPDATE \`$db\`.\`$t\` SET option_value='subscriber' WHERE option_name='default_role' AND option_value IN ('administrator','editor','author')"
+      ext_change "wordpress7" "$db.$t" "open sign-up off, new accounts are subscribers"
+    else ext_todo "wordpress7" "WordPress ($db) lets anybody sign up or gives new accounts too many rights"; fi
+  done 3< <(ext7_mysql "SELECT table_schema, table_name FROM information_schema.columns WHERE column_name='option_name' AND table_name LIKE '%options'")
+  return 0
+}
+
+# --- CPX7-5: more web applications ------------------------------------------------------------------------------
+# Adds one PHP line at the end of a settings file (before a closing tag) unless the setting is already there.
+ext7_php_add() {
+  local f="$1" re="$2" line="$3" what="$4" tmp
+  grep -Eq "$re" "$f" && return 1
+  tmp=$(mktemp /tmp/cpx.XXXXXX 2>/dev/null) || return 1
+  awk -v ins="$line" '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] ~ /^[ \t\r]*$/) n--; c = (n > 0 && a[n] ~ /^[ \t]*[?]>[ \t\r]*$/); for (i = 1; i <= n - c; i++) print a[i]; print ins; if (c) print a[n] }' "$f" > "$tmp"
+  if [ -s "$tmp" ] && ext6_php_ok "$tmp"; then
+    ext_backup "$f"; cat "$tmp" > "$f"; rm -f "$tmp"
+    ext_change "web7" "$f" "$what"
+    return 0
+  fi
+  rm -f "$tmp"; return 1
+}
+ext7_web_apps() {
+  local f d ch
+  local -a roots=()
+  mapfile -t roots < <(ext_webroots)
+  for d in /etc/mediawiki /var/lib/mediawiki /usr/share/moodle /etc/moodle /etc/roundcube /etc/phpbb /etc/phpbb3; do [ -d "$d" ] && roots+=("$d"); done
+  if [ "${#roots[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' f <&5; do
+      d="${f%/*}"
+      case "${f##*/}" in
+        LocalSettings.php)
+          grep -q 'wgSitename\|wgDBname' "$f" || continue
+          ext6_sed "$f" "web7" "MediaWiki error details off" ext6_php_ok 's/^([[:space:]]*[$](wgShowExceptionDetails|wgShowDBErrorBacktrace|wgShowSQLErrors|wgDebugToolbar|wgDebugComments)[[:space:]]*=[[:space:]]*)(true|TRUE|1)/\1false/'
+          ext6_sed "$f" "web7" "MediaWiki: visitors get no rights" ext6_php_ok "s/^([[:space:]]*[$]wgGroupPermissions[[]['\"][*]['\"][]][[]['\"](createaccount|edit|createpage|upload|delete|userrights|editinterface)['\"][]][[:space:]]*=[[:space:]]*)(true|TRUE|1)/\1false/"
+          ext7_php_add "$f" "wgGroupPermissions[[]['\"][*]['\"][]][[]['\"]createaccount" "\$wgGroupPermissions['*']['createaccount'] = false;" "MediaWiki: nobody signs up alone"
+          ext7_php_add "$f" "wgGroupPermissions[[]['\"][*]['\"][]][[]['\"]edit['\"]" "\$wgGroupPermissions['*']['edit'] = false;" "MediaWiki: only members edit"
+          ext6_web_conf "$f"
+          [ -d "$d/mw-config" ] && [ ! -L "$d/mw-config" ] && ! ext_pkg_owned "$d/mw-config" && ext_may_destroy && ext_quarantine "$d/mw-config" "leftover MediaWiki installer" ;;
+        config.php)
+          if grep -q '[$]CFG->dataroot' "$f"; then
+            ext6_sed "$f" "web7" "Moodle debug output off" ext6_php_ok 's/^([[:space:]]*[$]CFG->(debugdisplay)[[:space:]]*=[[:space:]]*)[^;]+;/\10;/; s/^([[:space:]]*[$]CFG->debug[[:space:]]*=[[:space:]]*)[^;]+;/\10;/; s/^([[:space:]]*@?ini_set[(]'"'"'display_errors'"'"',[[:space:]]*)'"'"'1'"'"'/\1'"'"'0'"'"'/'
+            ext7_php_add "$f" '[$]CFG->preventexecpath' '$CFG->preventexecpath = true;' "Moodle: program paths cannot be changed from the website"
+            ext6_web_conf "$f"
+          elif grep -Eq '[$]acm_type|PHPBB_INSTALLED' "$f"; then
+            ext6_sed "$f" "web7" "phpBB debug output off" ext6_php_ok "s/^([[:space:]]*@?define[(]['\"](DEBUG|DEBUG_EXTRA|DEBUG_CONTAINER)['\"],[[:space:]]*)true/\1false/"
+            ext6_web_conf "$f"
+            [ -d "$d/install" ] && ext_may_destroy && ext_quarantine "$d/install" "leftover phpBB installer"
+          fi ;;
+        config.inc.php)
+          grep -q "default_host\|imap_host\|des_key" "$f" || continue
+          ext6_sed "$f" "web7" "Roundcube installer off" ext6_php_ok "s/^([[:space:]]*[$](config|rcmail_config)[[]['\"]enable_installer['\"][]][[:space:]]*=[[:space:]]*)(true|TRUE|1)/\1false/"
+          grep -q 'rcmail-!24ByteDESkey[*]Str' "$f" && ext_todo "web7" "Roundcube still uses its public example key (des_key) in $f - set 24 random characters"
+          ext6_web_conf "$f"
+          [ -d "${d%/config}/installer" ] && ! ext_pkg_owned "${d%/config}/installer" && ext_may_destroy && ext_quarantine "${d%/config}/installer" "leftover Roundcube installer" ;;
+      esac
+    done 5< <(find -H "${roots[@]}" -xdev -maxdepth 6 -type f \( -name LocalSettings.php -o -name config.php -o -name config.inc.php \) -print0 2>/dev/null)
+  fi
+  for f in /etc/gitea/app.ini /etc/gitea/conf/app.ini /var/lib/gitea/custom/conf/app.ini /etc/forgejo/app.ini /etc/gogs/app.ini /home/git/gogs/custom/conf/app.ini /home/git/gitea/custom/conf/app.ini /opt/gitea/custom/conf/app.ini /usr/local/bin/custom/conf/app.ini; do
+    [ -f "$f" ] || continue
+    ch=0
+    ext_ini_set "$f" service DISABLE_REGISTRATION true gitea7 && ch=1
+    ext_ini_set "$f" security INSTALL_LOCK true gitea7 && ch=1
+    ext_ini_set "$f" security MIN_PASSWORD_LENGTH 12 gitea7 && ch=1
+    ext_ini_set "$f" security DISABLE_GIT_HOOKS true gitea7 && ch=1
+    grep -Eq '^[[:space:]]*RUN_MODE[[:space:]]*=[[:space:]]*dev' "$f" && ext6_sed "$f" "gitea7" "development mode off" "" 's/^([[:space:]]*RUN_MODE[[:space:]]*=[[:space:]]*)dev/\1prod/' && ch=1
+    ext_tighten 640 "$f"
+    if [ "$ch" -eq 1 ]; then
+      case "$f" in *forgejo*) ext_restart_or_restore forgejo "$f" ;; *gogs*) ext_restart_or_restore gogs "$f" ;; *) ext_restart_or_restore gitea "$f" ;; esac
+    fi
+  done
+  return 0
+}
+
+# --- CPX7-6: small settings and leftovers ------------------------------------------------------------------------
+ext7_small_settings() {
+  local f h list n p
+  f=/etc/apt/apt.conf.d/99cpx-no-reboot
+  if [ -d /etc/apt/apt.conf.d ] && [ ! -f "$f" ]; then
+    printf '// CyberPatriot: automatic updates never restart the VM in the middle of the round\nUnattended-Upgrade::Automatic-Reboot "false";\n' > "$f" && chmod 644 "$f" && ext_change "apt7" "$f" "created" "no automatic restart after updates"
+  fi
+  [ -f /etc/default/motd-news ] && ext_kv /etc/default/motd-news ENABLED 0 "=" motd7
+  f=/etc/security/limits.d/99-cpx7.conf
+  if [ -d /etc/security/limits.d ] && [ ! -f "$f" ] && ! grep -Eqs '^[[:space:]]*[*][[:space:]]+(hard|-)[[:space:]]+maxlogins' /etc/security/limits.conf /etc/security/limits.d/*.conf; then
+    printf '# CyberPatriot: at most 10 logins per person at the same time\n*    hard    maxlogins    10\n' > "$f" && chmod 644 "$f" && ext_change "limits7" "$f" "created" "maxlogins 10"
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active' && ! ext6_wanted firewalld; then
+    ext_svc_off firewalld.service "a second firewall next to UFW can undo its rules"
+  fi
+  [ -f /etc/fuse.conf ] && ! ext6_wanted sshfs fuse && ext_comment_lines /etc/fuse.conf "fuse7" ext7_fuse_bad
+  while IFS= read -r h <&4; do
+    for f in .pgpass .my.cnf .mylogin.cnf .netrc .smbcredentials .vnc/passwd .config/rclone/rclone.conf .gnupg/secring.gpg; do
+      [ -f "$h/$f" ] && [ ! -L "$h/$f" ] && ext_tighten 600 "$h/$f"
+    done
+  done 4< <(ext_homes)
+  for f in /etc/smbcredentials /etc/samba/credentials /etc/cifs-credentials /etc/ppp/chap-secrets /etc/ppp/pap-secrets /etc/ipsec.secrets /etc/openvpn/*.key /etc/openvpn/server/*.key /etc/wireguard/*.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] && ext_tighten 600 "$f"
+  done
+  # hacking tools and games the other lists miss
+  list=$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}' |
+    grep -Ex 'goldeneye|slowhttptest|luanti|luanti-server|openvas(-scanner)?|gvm|hcxtools|hcxdumptool|cgminer|bfgminer|ethminer|playonlinux|gnomine|xmoto|gnubg|hollywood|exploitdb|set|villain|covenant-kbx|havoc|king-phisher|gophish|sublist3r|feroxbuster|frpc|frps|dayon|sshpass|pyrit|cmospwd|chntpw|samdump2|bkhive|rainbowcrack|truecrack|wapiti|skipfish|arp-scan|arping|nbtscan|onesixtyone|snmpcheck|smtp-user-enum|dnsenum|dnsrecon|fierce|dmitry|amap(-align)?|unicornscan|hunt|siege|t50|thc-ipv6|udptunnel|iodine|dns2tcp|ptunnel(-ng)?|stunnel4|logkeys|lkl|tuxmath|assaultcube|nexuiz|sauerbraten|alien-arena|gnuchess|supertux|armagetronad|ltris|lbreakout2|gweled|tome4|crawl|angband|moon-buggy|nsnake|ninvaders|pacman4console|bastet|greed|kobodeluxe|torcs|speed-dreams|flightgear|widelands|megaglest|unknown-horizons|hexalate|gnome-2048|gnome-chess|gnome-klotski|gnome-nibbles|gnome-robots|gnome-taquin|gnome-tetravex|five-or-more|four-in-a-row|hitori|iagno|lightsoff|swell-foop|tali|gnome-games' | tr '\n' ' ')
+  for p in $list; do
+    case "$p" in arping|stunnel4|siege) ext_note "packages7" "Installed: $p (network tool - remove it if the README does not need it)"; continue ;; esac
+    ext6_wanted "$p" && continue
+    if ext_may_destroy; then ext_purge_pkg "$p"; else ext_todo "packages7" "Hacking tool or game: $p"; fi
+  done
+  # lists of card or social security numbers lying around (only reported: they may be part of a question)
+  n=$(timeout 30 grep -rIlE --include='*.txt' --include='*.csv' --include='*.tsv' --include='*.md' --include='*.sql' \
+    '(^|[^0-9-])([0-9]{3}-[0-9]{2}-[0-9]{4}|(4[0-9]{3}|5[1-5][0-9]{2}|6011)[ -]?[0-9]{4}[ -]?[0-9]{4}[ -]?[0-9]{4})([^0-9-]|$)' /home /srv /opt /var/www 2>/dev/null | grep -Ev '/(\.cache|\.mozilla|snap|node_modules|CyberPatriot)/' | head -n 15)
+  while IFS= read -r p <&3; do [ -n "$p" ] && ext_todo "privacy7" "File with card or social security numbers: $p - delete it unless the README or a question needs it"; done 3<<< "$n"
+  return 0
+}
+ext7_fuse_bad() { [[ "$1" =~ ^[[:space:]]*user_allow_other ]]; }
+
+sec_ext7_aggressive() {
+  local step
+  [ "${SELF_TEST:-no}" = "yes" ] && return 0
+  [ "${AUDIT_ONLY:-no}" = "yes" ] && return 0
+  [ "${CPX_RAN:-no}" = "yes" ] || return 0
+  echo -e "\n${Y}=== Extension Pack v7 (CPX7): hidden start-up commands, Tomcat, xrdp, Docker, mail, wikis and forums ===${N}"
+  for step in ext7_rescue_shell ext7_dot_files ext7_hidden_programs ext7_tomcat ext7_xrdp ext7_cockpit ext7_docker_defaults ext7_ldap ext7_mail ext7_databases ext7_web_apps ext7_small_settings; do
+    "$step" || ext_fail "$step" "CPX7 step reported an error"
+  done
+  CPX7_RAN="yes"
+  log "[CPX7] finished (totals: $CPX_CHANGES changes, $CPX_TODOS to check, $CPX_FAILS failures)"
+  return 0
+}
+
+sec_ext7_health() {
+  local out="" f p="$CPX_HC_PASS" q="$CPX_HC_FAIL"
+  if [ "$CPX7_RAN" = "yes" ]; then
+    echo -e "\n${CPX_CYAN}=== Extension Pack v7 (CPX7) read-back verification ===${N}"
+    out=$(grep -lsE 'SYSTEMD_SULOGIN_FORCE[[:space:]]*=[[:space:]]*"?(1|yes|true)' /etc/systemd/system/*.service.d/*.conf /etc/systemd/system/rescue.service /etc/systemd/system/emergency.service 2>/dev/null | tr '\n' ' ')
+    if [ -z "$out" ]; then ext_hc "Recovery mode asks for the root password" PASS; else ext_hc "Recovery mode asks for the root password" FAIL "$out"; fi
+    out=""
+    for f in /etc/tomcat*/tomcat-users.xml /opt/tomcat*/conf/tomcat-users.xml /opt/apache-tomcat*/conf/tomcat-users.xml; do
+      [ -f "$f" ] && ! ext7_tomcat_line "$f" | cmp -s - "$f" && out="$out $f"
+    done
+    if [ -z "$out" ]; then ext_hc "No Tomcat account uses a standard password" PASS; else ext_hc "No Tomcat account uses a standard password" FAIL "$out"; fi
+    if command -v apt-config >/dev/null 2>&1; then
+      if apt-config dump 2>/dev/null | grep -Eiq '^Unattended-Upgrade::Automatic-Reboot "(true|1)"'; then ext_hc "Updates never restart the VM by themselves" FAIL "apt-config dump"; else ext_hc "Updates never restart the VM by themselves" PASS; fi
+    fi
+    echo "  CPX7 Verification: $((CPX_HC_PASS - p)) passed, $((CPX_HC_FAIL - q)) failed"
+  fi
+  ext7_safety_check
+  return 0
+}
 # ===================== END OF EXTENSION PACK (CPX) =====================
 
 # ===================== EXTENSION PACK V2 (CPX2) - ADDITIVE DEEP HARDENING =====================
@@ -13674,7 +14776,7 @@ if ch: print(json.dumps(d,indent=2))
         ext_backup "$f"
         cat "$tmp" > "$f"
         ext_change "docker2" "$f" "enabled no-new-privileges and live-restore"
-        ext_restart_or_restore docker "$f" || true
+        ext7_docker_restart old "$f" || true
       fi
       rm -f "$tmp"
     fi
@@ -15843,6 +16945,7 @@ sec_ext3_aggressive
 sec_ext4_aggressive
 sec_ext5_aggressive
 sec_ext6_aggressive
+sec_ext7_aggressive
 sec_upgrade
 sec_guide_108_audit
 sec_training_round2_exact
@@ -15857,6 +16960,7 @@ sec_ext3_health
 sec_ext4_health
 sec_ext5_health
 sec_ext6_health
+sec_ext7_health
 ext_start_background_upgrade
 
 echo -e "\n${G}====================================================${N}"
